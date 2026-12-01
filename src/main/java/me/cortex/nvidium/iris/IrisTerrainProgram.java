@@ -6,17 +6,17 @@ import me.cortex.nvidium.Nvidium;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import me.jellysquid.mods.sodium.client.util.TextureUtil;
-import net.coderbot.iris.gl.IrisRenderSystem;
-import net.coderbot.iris.gl.blending.BlendModeOverride;
-import net.coderbot.iris.gl.blending.BufferBlendOverride;
-import net.coderbot.iris.gl.framebuffer.GlFramebuffer;
-import net.coderbot.iris.gl.program.ProgramImages;
-import net.coderbot.iris.gl.program.ProgramSamplers;
-import net.coderbot.iris.gl.program.ProgramUniforms;
-import net.coderbot.iris.pipeline.SodiumTerrainPipeline;
-import net.coderbot.iris.samplers.IrisSamplers;
-import net.coderbot.iris.uniforms.CapturedRenderingState;
-import net.coderbot.iris.uniforms.custom.CustomUniforms;
+import net.irisshaders.iris.gl.IrisRenderSystem;
+import net.irisshaders.iris.gl.blending.BlendModeOverride;
+import net.irisshaders.iris.gl.blending.BufferBlendOverride;
+import net.irisshaders.iris.gl.framebuffer.GlFramebuffer;
+import net.irisshaders.iris.gl.program.ProgramImages;
+import net.irisshaders.iris.gl.program.ProgramSamplers;
+import net.irisshaders.iris.gl.program.ProgramUniforms;
+import net.irisshaders.iris.pipeline.SodiumTerrainPipeline;
+import net.irisshaders.iris.samplers.IrisSamplers;
+import net.irisshaders.iris.uniforms.CapturedRenderingState;
+import net.irisshaders.iris.uniforms.custom.CustomUniforms;
 import net.minecraft.client.MinecraftClient;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
@@ -127,14 +127,14 @@ public class IrisTerrainProgram {
                 this.framebuffer = stp.getTerrainSolidFramebuffer();
                 this.blendOverride = null;
                 this.bufferOverrides = null;
-                this.alphaRef = net.coderbot.iris.gl.blending.AlphaTest.ALWAYS.getReference();
+                this.alphaRef = net.irisshaders.iris.gl.blending.AlphaTest.ALWAYS.reference();
             }
             case SOLID, SOLID_INVARIANT -> {
                 // Iris IrisChunkProgramOverrides: GBUFFER_SOLID uses the solid FB, solid overrides and AlphaTest.ALWAYS
                 this.framebuffer = stp.getTerrainSolidFramebuffer();
                 this.blendOverride = stp.getTerrainSolidBlendOverride();
                 this.bufferOverrides = stp.getTerrainSolidBufferOverrides();
-                this.alphaRef = net.coderbot.iris.gl.blending.AlphaTest.ALWAYS.getReference();
+                this.alphaRef = net.irisshaders.iris.gl.blending.AlphaTest.ALWAYS.reference();
             }
             case OPAQUE -> {
                 // Iris binds the solid framebuffer for every non-reverse-order pass (IrisChunkProgramOverrides.bindFramebuffer)
@@ -142,21 +142,21 @@ public class IrisTerrainProgram {
                 this.blendOverride = stp.getTerrainCutoutBlendOverride();
                 this.bufferOverrides = stp.getTerrainCutoutBufferOverrides();
                 this.alphaRef = stp.getTerrainCutoutAlpha() == null ? 0.1f
-                        : stp.getTerrainCutoutAlpha().orElse(net.coderbot.iris.pipeline.newshader.AlphaTests.ONE_TENTH_ALPHA).getReference();
+                        : stp.getTerrainCutoutAlpha().orElse(net.irisshaders.iris.gl.blending.AlphaTests.ONE_TENTH_ALPHA).reference();
             }
             case TRANSLUCENT -> {
                 this.framebuffer = stp.getTranslucentFramebuffer();
                 this.blendOverride = stp.getTranslucentBlendOverride();
                 this.bufferOverrides = stp.getTranslucentBufferOverrides();
                 this.alphaRef = stp.getTranslucentAlpha() == null ? 0.0f
-                        : stp.getTranslucentAlpha().orElse(net.coderbot.iris.gl.blending.AlphaTest.ALWAYS).getReference();
+                        : stp.getTranslucentAlpha().orElse(net.irisshaders.iris.gl.blending.AlphaTest.ALWAYS).reference();
             }
             default -> {
                 this.framebuffer = stp.getShadowFramebuffer();
                 this.blendOverride = stp.getShadowBlendOverride();
                 this.bufferOverrides = stp.getShadowBufferOverrides();
                 this.alphaRef = stp.getShadowAlpha() == null ? 0.1f
-                        : stp.getShadowAlpha().orElse(net.coderbot.iris.pipeline.newshader.AlphaTests.ONE_TENTH_ALPHA).getReference();
+                        : stp.getShadowAlpha().orElse(net.irisshaders.iris.gl.blending.AlphaTests.ONE_TENTH_ALPHA).reference();
             }
         }
         this.hasBufferOverrides = bufferOverrides != null && !bufferOverrides.isEmpty();

@@ -35,7 +35,7 @@ final class IrisDebugDump {
 
     static String packName() {
         try {
-            return sanitize(net.coderbot.iris.Iris.getCurrentPackName());
+            return sanitize(net.irisshaders.iris.Iris.getCurrentPackName());
         } catch (Throwable t) {
             return "unknown";
         }

@@ -1,11 +1,11 @@
 package me.cortex.nvidium.iris;
 
 import me.cortex.nvidium.Nvidium;
-import net.coderbot.iris.Iris;
-import net.coderbot.iris.block_rendering.BlockRenderingSettings;
-import net.coderbot.iris.pipeline.ShadowRenderer;
-import net.coderbot.iris.pipeline.SodiumTerrainPipeline;
-import net.coderbot.iris.pipeline.WorldRenderingPipeline;
+import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
+import net.irisshaders.iris.shadows.ShadowRenderer;
+import net.irisshaders.iris.pipeline.SodiumTerrainPipeline;
+import net.irisshaders.iris.pipeline.WorldRenderingPipeline;
 import net.minecraft.client.MinecraftClient;
 
 import java.util.Collections;
@@ -22,7 +22,7 @@ public final class IrisCompat {
     // The Iris pipeline that was current when the current RSM decided whether Nvidium is enabled (identity, weakly held).
     private static java.lang.ref.WeakReference<WorldRenderingPipeline> initPipeline = new java.lang.ref.WeakReference<>(null);
 
-    /** Compute IrisMode.extendedFormat/separateAo from Iris BlockRenderingSettings. Called at RSM &lt;init&gt; TAIL.
+    /** Compute IrisMode.extendedFormat/separateAo from Iris WorldRenderingSettings. Called at RSM &lt;init&gt; TAIL.
      *  <p>Additionally, when Nvidium can run and the extended format is on and an Iris pipeline already exists, the pack
      *  is validated eagerly (programs built through {@link IrisTerrainPrograms#current()}). If that fails the pipeline is
      *  blacklisted WITHOUT scheduling a reload, so the caller must evaluate {@link #isCurrentPipelineBlacklisted()}
@@ -30,10 +30,10 @@ public final class IrisCompat {
     public static void updateModeAtInit() {
         boolean ext = false, sepAo = false;
         try {
-            ext = BlockRenderingSettings.INSTANCE.shouldUseExtendedVertexFormat();
-            sepAo = BlockRenderingSettings.INSTANCE.shouldUseSeparateAo();
+            ext = WorldRenderingSettings.INSTANCE.shouldUseExtendedVertexFormat();
+            sepAo = WorldRenderingSettings.INSTANCE.shouldUseSeparateAo();
         } catch (Throwable t) {
-            Nvidium.LOGGER.error("[Nvidium/Iris] Failed to query Iris BlockRenderingSettings, assuming vanilla format", t);
+            Nvidium.LOGGER.error("[Nvidium/Iris] Failed to query Iris WorldRenderingSettings, assuming vanilla format", t);
         }
         IrisMode.extendedFormat = ext;
         IrisMode.separateAo = sepAo;
@@ -83,7 +83,7 @@ public final class IrisCompat {
         }
         boolean ext;
         try {
-            ext = BlockRenderingSettings.INSTANCE.shouldUseExtendedVertexFormat();
+            ext = WorldRenderingSettings.INSTANCE.shouldUseExtendedVertexFormat();
         } catch (Throwable t) {
             return;
         }

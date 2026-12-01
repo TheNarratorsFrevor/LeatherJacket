@@ -48,7 +48,7 @@ public final class IrisShadowCullData {
     /** Iris ReversedAdvancedShadowCullingFrustum: cull box ({@link #boxHalf}), then keep box ({@link #keepHalf}), then planes. */
     public static final int KIND_REVERSED = 5;
 
-    private static final String P = "net.coderbot.iris.shadows.frustum.";
+    private static final String P = "net.irisshaders.iris.shadows.frustum.";
     private static final String N_ADVANCED = P + "advanced.AdvancedShadowCullingFrustum";
     private static final String N_REVERSED = P + "advanced.ReversedAdvancedShadowCullingFrustum";
     private static final String N_BOX_FRUSTUM = P + "fallback.BoxCullingFrustum";
