@@ -1,0 +1,333 @@
+// ============================================================================================
+// Nvidium x Iris: mesh-stage wrapper (composition step 5, see docs/IRIS_CONTRACTS.md "B <-> C").
+//
+// Appended LAST, after `#version` + extensions + NVD_* defines + mesh_layout.glsl + the converted
+// pack vertex shader (converter body). It defines `void main()`.
+//
+// Rules this file follows (pack code precedes it and owns the global namespace):
+//  * every global this file declares starts with `nvd_` / `NVD_` (plus the block names
+//    `NvdMeshScene` and `Task`, which the contract reserves);
+//  * every local variable also starts with `nvd_`, so that leftover pack #defines cannot rewrite it;
+//  * the frozen names (nvd_in_*, nvd_attr_*, iris_VertexID, iris_vs_Position, iris_vs_PointSize,
+//    nvd_assignAttributes, nvd_copyOut, iris_vertMain) are declared by the converter body, NOT here;
+//  * no #import lines: the file is self-contained, so the composer only has to append its text.
+//
+// Defines read here:
+//  NVD_QUADS_PER_MESHLET  (required, 8 or 4; must equal the value the task shader was built with)
+//  NVD_TRANSLUCENT        translucent payload (terrain/iris/translucent_task.glsl), else opaque payload
+//  NVD_SEPARATE_AO        Iris pack directive separateAo=true (vertex byte 6 holds AO instead of the
+//                         low light nibbles); must match IrisMode.separateAo of the loaded geometry
+//  NVD_SHADOW             accepted, currently unused in the mesh stage
+//
+// Vertex record (A -> B contract, 16 B per vertex, 4 vertices per quad):
+//  V.x  = x u16 | y u16<<16            V.y 0-15 = z u16
+//  V.y 16-23 = !separateAo: (blockLight8&15) | (skyLight8&15)<<4 ; separateAo: AO byte
+//  V.y 24-31 = byte k of the per-quad word Q (k = vertex index in quad)
+//  V.z 0-23 = RGB, 24-27 = blockLight8>>4, 28-31 = skyLight8>>4
+//  V.w  = u u16 | v u16<<16
+//  Q: 0-15 blockId (i16), 16-17 renderType+1, 18 mip, 19 cutout, 20-23/24-27/28-31 block-local x/y/z
+// ============================================================================================
+
+#ifndef NVD_QUADS_PER_MESHLET
+#error NVD_QUADS_PER_MESHLET must be defined (8 or 4)
+#endif
+
+// Protect the (contract-fixed) payload member names from any pack macro that survived preprocessing.
+#undef Task
+#undef origin
+#undef baseOffset
+#undef quadCount
+#undef binIa
+#undef binIb
+#undef binVa
+#undef binVb
+#undef originAndBaseData
+
+// --------------------------------------------------------------------------------------------
+// Scene UBO: byte-identical std140 layout to `SceneData` in occlusion/scene.glsl (binding 0,
+// resolved through glBufferAddressRangeNV(GL_UNIFORM_BUFFER_ADDRESS_NV, 0, ...)).
+// --------------------------------------------------------------------------------------------
+struct nvd_Section {
+    ivec4 header;
+    ivec4 renderRanges;
+};
+
+struct nvd_Region {
+    uint64_t a;
+    uint64_t b;
+};
+
+layout(std140, binding = 0) uniform NvdMeshScene {
+    mat4 nvd_MVP;                 //   0
+    ivec4 nvd_chunkPosition;      //  64
+    vec4 nvd_subchunkOffset;      //  80
+    vec4 nvd_fogColour;           //  96
+
+    readonly restrict uint16_t *nvd_regionIndicies;           // 112
+    readonly restrict nvd_Region *nvd_regionData;             // 120
+    readonly restrict nvd_Section *nvd_sectionData;           // 128
+    readonly restrict uint8_t *nvd_regionVisibility;          // 136
+    readonly restrict uint8_t *nvd_sectionVisibility;         // 144
+    readonly restrict uvec2 *nvd_terrainCommandBuffer;        // 152
+    readonly restrict uvec2 *nvd_translucencyCommandBuffer;   // 160
+    readonly restrict uint16_t *nvd_sortingRegionList;        // 168
+    readonly restrict uvec4 *nvd_terrainData;                 // 176
+    uint32_t *nvd_statistics_buffer;                          // 184
+
+    float nvd_fogStart;           // 192
+    float nvd_fogEnd;             // 196
+    bool nvd_isCylindricalFog;    // 200
+    uint16_t nvd_regionCount;     // 204
+    uint8_t nvd_frameId;          // 206
+} nvd_scene;
+
+// --------------------------------------------------------------------------------------------
+// Task payload: block name and member list identical to terrain/iris/{task,translucent_task}.glsl.
+// --------------------------------------------------------------------------------------------
+#ifdef NVD_TRANSLUCENT
+taskNV in Task {
+    vec4 originAndBaseData;   // xyz = section origin relative to the camera section corner, w = uintBitsToFloat(quad offset)
+    uint quadCount;
+} nvd_task;
+#else
+taskNV in Task {
+    vec3 origin;              // section origin relative to the camera section corner
+    uint baseOffset;          // quad offset of the section in terrainData
+    uint quadCount;           // number of quads emitted for this section (sum of the bins)
+
+    // Binary search indices (cumulative bin ends) and bin start offsets
+    uvec4 binIa;
+    uvec4 binIb;
+    uvec4 binVa;
+    uvec4 binVb;
+} nvd_task;
+#endif
+
+// --------------------------------------------------------------------------------------------
+// Helpers
+// --------------------------------------------------------------------------------------------
+
+// Absolute quad index (into terrainData, in quads) of the nvd_i-th quad of this task, or 0xFFFFFFFF.
+// Same bin search as terrain/mesh.glsl getOffset(), but with an explicit index.
+uint nvd_quadIndex(uint nvd_i) {
+#ifdef NVD_TRANSLUCENT
+    if (nvd_i < nvd_task.quadCount) {
+        return floatBitsToUint(nvd_task.originAndBaseData.w) + nvd_i;
+    }
+    return 0xFFFFFFFFu;
+#else
+    uint nvd_base = nvd_task.baseOffset;
+    if (nvd_i < nvd_task.binIa.x) {
+        return nvd_task.binVa.x + nvd_i + nvd_base;
+    } else if (nvd_i < nvd_task.binIa.y) {
+        return nvd_task.binVa.y + (nvd_i - nvd_task.binIa.x) + nvd_base;
+    } else if (nvd_i < nvd_task.binIa.z) {
+        return nvd_task.binVa.z + (nvd_i - nvd_task.binIa.y) + nvd_base;
+    } else if (nvd_i < nvd_task.binIa.w) {
+        return nvd_task.binVa.w + (nvd_i - nvd_task.binIa.z) + nvd_base;
+    } else if (nvd_i < nvd_task.binIb.x) {
+        return nvd_task.binVb.x + (nvd_i - nvd_task.binIa.w) + nvd_base;
+    } else if (nvd_i < nvd_task.binIb.y) {
+        return nvd_task.binVb.y + (nvd_i - nvd_task.binIb.x) + nvd_base;
+    } else if (nvd_i < nvd_task.binIb.z) {
+        return nvd_task.binVb.z + (nvd_i - nvd_task.binIb.y) + nvd_base;
+    } else if (nvd_i < nvd_task.binIb.w) {
+        return nvd_task.binVb.w + (nvd_i - nvd_task.binIb.z) + nvd_base;
+    }
+    return 0xFFFFFFFFu;
+#endif
+}
+
+vec3 nvd_sectionOrigin() {
+#ifdef NVD_TRANSLUCENT
+    return nvd_task.originAndBaseData.xyz;
+#else
+    return nvd_task.origin;
+#endif
+}
+
+// Section-relative position, identical to XHFPModelVertexType.decodePosition / vertex_format.glsl.
+vec3 nvd_decodePosition(uvec4 nvd_v) {
+    uvec3 nvd_p = uvec3(nvd_v.x & 0xFFFFu, nvd_v.x >> 16, nvd_v.y & 0xFFFFu);
+    return vec3(nvd_p) * (32.0 / 65536.0) - 8.0;
+}
+
+// Raw u16 texture coordinates.
+uvec2 nvd_decodeRawUV(uvec4 nvd_v) {
+    return uvec2(nvd_v.w & 0xFFFFu, nvd_v.w >> 16);
+}
+
+// What a GL_BYTE normalized attribute delivers for a value Iris packed with NormI8.pack():
+// Java `(int)(x * 127)` (truncation towards zero), then GL snorm decode max(c / 127, -1).
+float nvd_snorm8(float nvd_x) {
+    return trunc(clamp(nvd_x, -1.0, 1.0) * 127.0) * (1.0 / 127.0);
+}
+vec3 nvd_snorm8(vec3 nvd_x) {
+    return trunc(clamp(nvd_x, -1.0, 1.0) * 127.0) * (1.0 / 127.0);
+}
+
+// Port of Iris NormalHelper.rsqrt: 1/sqrt(x), but 1 for x == 0 (keeps zero vectors zero).
+float nvd_rsqrt(float nvd_x) {
+    return nvd_x == 0.0 ? 1.0 : inversesqrt(nvd_x);
+}
+
+// Port of Iris NormalHelper.computeFaceNormal (unquantized).
+vec3 nvd_faceNormal(vec3 nvd_p0, vec3 nvd_p1, vec3 nvd_p2, vec3 nvd_p3) {
+    vec3 nvd_d0 = nvd_p2 - nvd_p0;
+    vec3 nvd_d1 = nvd_p3 - nvd_p1;
+    vec3 nvd_n = vec3(nvd_d0.y * nvd_d1.z - nvd_d0.z * nvd_d1.y,
+                      nvd_d0.z * nvd_d1.x - nvd_d0.x * nvd_d1.z,
+                      nvd_d0.x * nvd_d1.y - nvd_d0.y * nvd_d1.x);
+    float nvd_l = sqrt(dot(nvd_n, nvd_n));
+    if (nvd_l != 0.0) {
+        nvd_n /= nvd_l;
+    }
+    return nvd_n;
+}
+
+// Port of Iris NormalHelper.computeTangent(normal, TriView) on vertices 0,1,2 (unquantized).
+// Returns xyz = tangent, w = handedness (+1/-1).
+vec4 nvd_tangent(vec3 nvd_n, vec3 nvd_p0, vec3 nvd_p1, vec3 nvd_p2, vec2 nvd_uv0, vec2 nvd_uv1, vec2 nvd_uv2) {
+    vec3 nvd_e1 = nvd_p1 - nvd_p0;
+    vec3 nvd_e2 = nvd_p2 - nvd_p0;
+
+    float nvd_du1 = nvd_uv1.x - nvd_uv0.x;
+    float nvd_dv1 = nvd_uv1.y - nvd_uv0.y;
+    float nvd_du2 = nvd_uv2.x - nvd_uv0.x;
+    float nvd_dv2 = nvd_uv2.y - nvd_uv0.y;
+
+    float nvd_fdenom = nvd_du1 * nvd_dv2 - nvd_du2 * nvd_dv1;
+    float nvd_f = nvd_fdenom == 0.0 ? 1.0 : 1.0 / nvd_fdenom;
+
+    vec3 nvd_t = nvd_f * (nvd_dv2 * nvd_e1 - nvd_dv1 * nvd_e2);
+    nvd_t *= nvd_rsqrt(dot(nvd_t, nvd_t));
+
+    vec3 nvd_b = nvd_f * (-nvd_du2 * nvd_e1 + nvd_du1 * nvd_e2);
+    nvd_b *= nvd_rsqrt(dot(nvd_b, nvd_b));
+
+    // predicted bitangent = tangent x normal
+    vec3 nvd_pb = vec3(nvd_t.y * nvd_n.z - nvd_t.z * nvd_n.y,
+                       nvd_t.z * nvd_n.x - nvd_t.x * nvd_n.z,
+                       nvd_t.x * nvd_n.y - nvd_t.y * nvd_n.x);
+
+    float nvd_w = dot(nvd_b, nvd_pb) < 0.0 ? -1.0 : 1.0;
+    return vec4(nvd_t, nvd_w);
+}
+
+// Emulates the XHFP at_midBlock bytes: Java `(int)((local + 0.5 - pos) * 64) & 0xFF`, read back as a
+// signed non-normalized GL_BYTE.
+vec3 nvd_midBlock(uvec3 nvd_local, vec3 nvd_pos) {
+    ivec3 nvd_m = ivec3(trunc((vec3(nvd_local) + 0.5 - nvd_pos) * 64.0));
+    nvd_m = (nvd_m << 24) >> 24;
+    return vec3(nvd_m);
+}
+
+void nvd_emitQuadIndices(uint nvd_q) {
+    uint nvd_prim = nvd_q * 6u;
+    uint nvd_vtx = nvd_q << 2;
+    // Sodium winding: (0,1,2), (2,3,0)
+    gl_PrimitiveIndicesNV[nvd_prim + 0u] = nvd_vtx + 0u;
+    gl_PrimitiveIndicesNV[nvd_prim + 1u] = nvd_vtx + 1u;
+    gl_PrimitiveIndicesNV[nvd_prim + 2u] = nvd_vtx + 2u;
+    gl_PrimitiveIndicesNV[nvd_prim + 3u] = nvd_vtx + 2u;
+    gl_PrimitiveIndicesNV[nvd_prim + 4u] = nvd_vtx + 3u;
+    gl_PrimitiveIndicesNV[nvd_prim + 5u] = nvd_vtx + 0u;
+}
+
+// --------------------------------------------------------------------------------------------
+// Entry point: one thread per output vertex, thread lid = 4*q + corner.
+// --------------------------------------------------------------------------------------------
+void main() {
+    uint nvd_lid = gl_LocalInvocationID.x;
+    uint nvd_q = nvd_lid >> 2;
+    uint nvd_corner = nvd_lid & 3u;
+    uint nvd_firstQuad = gl_WorkGroupID.x * uint(NVD_QUADS_PER_MESHLET);
+
+    if (nvd_lid == 0u) {
+        // The task launches ceil(quadCount / NVD_QUADS_PER_MESHLET) meshlets, so this is >= 1 here.
+        // Valid quads are always a prefix of the meshlet, so primitives [0, 2*n) only reference written vertices.
+        int nvd_remaining = int(nvd_task.quadCount) - int(nvd_firstQuad);
+        gl_PrimitiveCountNV = uint(clamp(nvd_remaining, 0, NVD_QUADS_PER_MESHLET)) * 2u;
+    }
+
+    uint nvd_quad = nvd_quadIndex(nvd_firstQuad + nvd_q);
+    if (nvd_quad == 0xFFFFFFFFu) {
+        return;
+    }
+
+    if (nvd_corner == 0u) {
+        nvd_emitQuadIndices(nvd_q);
+    }
+
+    // Each thread loads all 4 vertices of its quad (the 4 threads of a quad hit the same 64 B).
+    uint nvd_vbase = nvd_quad << 2;
+    uvec4 nvd_v0 = nvd_scene.nvd_terrainData[nvd_vbase + 0u];
+    uvec4 nvd_v1 = nvd_scene.nvd_terrainData[nvd_vbase + 1u];
+    uvec4 nvd_v2 = nvd_scene.nvd_terrainData[nvd_vbase + 2u];
+    uvec4 nvd_v3 = nvd_scene.nvd_terrainData[nvd_vbase + 3u];
+    uvec4 nvd_vs = nvd_corner == 0u ? nvd_v0 : (nvd_corner == 1u ? nvd_v1 : (nvd_corner == 2u ? nvd_v2 : nvd_v3));
+
+    // ---- per-quad word Q (byte k lives in vertex k, bits 24-31 of .y)
+    uint nvd_Q = (nvd_v0.y >> 24) | ((nvd_v1.y >> 24) << 8) | ((nvd_v2.y >> 24) << 16) | ((nvd_v3.y >> 24) << 24);
+    int nvd_blockId = int(nvd_Q << 16) >> 16;            // i16, 0xFFFF -> -1
+    int nvd_renderType = int((nvd_Q >> 16) & 3u) - 1;    // -1 block, 0 light voxel, 1 fluid
+    uvec3 nvd_local = uvec3(nvd_Q >> 20, nvd_Q >> 24, nvd_Q >> 28) & 15u;
+
+    // ---- positions (section relative, the space Iris computes normals/tangents/midBlock in)
+    vec3 nvd_p0 = nvd_decodePosition(nvd_v0);
+    vec3 nvd_p1 = nvd_decodePosition(nvd_v1);
+    vec3 nvd_p2 = nvd_decodePosition(nvd_v2);
+    vec3 nvd_p3 = nvd_decodePosition(nvd_v3);
+    vec3 nvd_ps = nvd_decodePosition(nvd_vs);
+
+    // ---- texture coordinates
+    uvec2 nvd_r0 = nvd_decodeRawUV(nvd_v0);
+    uvec2 nvd_r1 = nvd_decodeRawUV(nvd_v1);
+    uvec2 nvd_r2 = nvd_decodeRawUV(nvd_v2);
+    uvec2 nvd_r3 = nvd_decodeRawUV(nvd_v3);
+    const float nvd_texScale = 1.0 / 65536.0;
+
+    // ---- per-quad derived attributes (identical on all 4 corners, as in XHFPTerrainVertex)
+    vec3 nvd_normal = nvd_faceNormal(nvd_p0, nvd_p1, nvd_p2, nvd_p3);
+    vec4 nvd_tan = nvd_tangent(nvd_normal, nvd_p0, nvd_p1, nvd_p2,
+                               vec2(nvd_r0) * nvd_texScale, vec2(nvd_r1) * nvd_texScale, vec2(nvd_r2) * nvd_texScale);
+    // mc_midTexCoord: XHFP stores the quad-average uv as u16 (UNSIGNED_SHORT, not normalized), so GL
+    // delivers the raw 0..65535 value; Iris's injected iris_MidTex multiplies by 1/65536.
+    uvec2 nvd_midTexRaw = (nvd_r0 + nvd_r1 + nvd_r2 + nvd_r3) >> 2;
+
+    // ---- this vertex
+    nvd_in_pos = nvd_ps + nvd_sectionOrigin() + nvd_scene.nvd_subchunkOffset.xyz;
+    nvd_in_uv = vec2(nvd_decodeRawUV(nvd_vs)) * nvd_texScale;
+
+    uint nvd_byte6 = (nvd_vs.y >> 16) & 0xFFu;
+    uvec3 nvd_rgb = (uvec3(nvd_vs.z) >> uvec3(0u, 8u, 16u)) & 0xFFu;
+    uint nvd_bl4 = (nvd_vs.z >> 24) & 15u;
+    uint nvd_sl4 = (nvd_vs.z >> 28) & 15u;
+#ifdef NVD_SEPARATE_AO
+    // Light low nibbles are not stored in this mode (byte 6 is the AO byte).
+    nvd_in_light = ivec2(int(nvd_bl4 << 4), int(nvd_sl4 << 4));
+    nvd_in_color = vec4(vec3(nvd_rgb) * (1.0 / 255.0), float(nvd_byte6) * (1.0 / 255.0));
+#else
+    nvd_in_light = ivec2(int((nvd_bl4 << 4) | (nvd_byte6 & 15u)), int((nvd_sl4 << 4) | (nvd_byte6 >> 4)));
+    nvd_in_color = vec4(vec3(nvd_rgb) * (1.0 / 255.0), 1.0);   // RGB already premultiplied by AO
+#endif
+
+    nvd_attr_iris_Normal = vec4(nvd_snorm8(nvd_normal), 0.0);
+    nvd_attr_at_tangent = vec4(nvd_snorm8(nvd_tan.xyz), nvd_snorm8(nvd_tan.w));
+    nvd_attr_mc_midTexCoord = vec4(vec2(nvd_midTexRaw), 0.0, 1.0);
+    nvd_attr_mc_Entity = vec4(float(nvd_blockId), float(nvd_renderType), 0.0, 1.0);
+    // ignoreMidBlock is only set for voxelized light blocks (renderType 0): the bytes are 0 there.
+    // 3-component attribute: GL supplies w = 1.
+    nvd_attr_at_midBlock = vec4(nvd_renderType == 0 ? vec3(0.0) : nvd_midBlock(nvd_local, nvd_ps), 1.0);
+
+    // gl_VertexID % 4 == corner, like Sodium's non-indexed quads
+    iris_VertexID = int(nvd_vbase + nvd_corner);
+    iris_vs_Position = vec4(0.0);
+    iris_vs_PointSize = 1.0;
+
+    nvd_assignAttributes();
+    iris_vertMain();
+
+    gl_MeshVerticesNV[nvd_lid].gl_Position = iris_vs_Position;
+    nvd_copyOut(nvd_lid);
+}
