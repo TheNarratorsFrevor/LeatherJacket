@@ -133,6 +133,10 @@ public class RenderPipeline {
     public void renderFrameIris(Viewport frustum, ChunkRenderMatrices crm, TerrainRenderPass pass, double px, double py, double pz) {
         IrisGlState.drainErrors();
         IrisTerrainProgram opaque = IrisTerrainRasterizer.resolve(IrisTerrainRasterizer.Kind.OPAQUE);
+        if (opaque == null && IrisTerrainRasterizer.isCurrentBlacklisted()) {
+            //Pack is (now) unsupported; the reload to Sodium+Iris runs before the next frame. Draw nothing until then.
+            return;
+        }
         renderFrame0(frustum, crm, px, py, pz, pass, opaque);
     }
 
@@ -294,6 +298,10 @@ public class RenderPipeline {
         if (iris) {
             if (irisOpaque != null) {
                 irisBegan = IrisTerrainRasterizer.begin(irisOpaque, crm, irisPass);
+                if (!irisBegan) {
+                    //begin() failed and blacklisted the pack (it already undid itself); skip occlusion/draws this frame
+                    return;
+                }
             }
             irisState = IrisGlState.capture();
         }
@@ -428,7 +436,12 @@ public class RenderPipeline {
 
     //TODO: refactor out of the render pipeline along with regionVisibilityTracking and removeRegion and statistics
     public void removeARegion() {
-        removeRegion(regionVisibilityTracking.findMostLikelyLeastSeenRegion(sectionManager.getRegionManager().maxRegionIndex()));
+        int id = regionVisibilityTracking.findMostLikelyLeastSeenRegion(sectionManager.getRegionManager().maxRegionIndex());
+        if (id < 0) {
+            //No region has enough visibility history yet (e.g. right after joining/teleporting); try again next frame
+            return;
+        }
+        removeRegion(id);
     }
 
     /*

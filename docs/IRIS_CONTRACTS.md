@@ -36,7 +36,7 @@ See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
 - `V.x` = x u16 | y u16<<16 ; `V.y` bits 0-15 = z u16 ; (positions decode exactly as today: `p*(32/65536) - 8`)
 - `V.y` bits 16-23 = `!separateAo`: `(blockLight8 & 15) | (skyLight8 & 15)<<4` ; `separateAo`: AO byte (0..255)
 - `V.y` bits 24-31 = byte k (k = vertex index in quad 0..3, LSB first) of the 32-bit per-quad word **Q**
-- `V.z` bits 0-23 = RGB (`!separateAo`: premultiplied by AO like Sodium Compact; `separateAo`: raw RGB) ; bits 24-27 = `blockLight8>>4` ; bits 28-31 = `skyLight8>>4`
+- `V.z` bits 0-23 = RGB (`!separateAo`: premultiplied by AO like Sodium Compact; `separateAo`: raw RGB) ; bits 24-27 = `blockLight8>>4` ; bits 28-31 = `skyLight8>>4` (`separateAo`: rounded, `min(15, (light8+8)>>4)`, since the low nibbles are not stored)
 - `V.w` = u u16 | v u16<<16 (normalized /65536, same as today)
 - **Q**: bits 0-15 blockId (u16, 0xFFFF = -1) ; 16-17 renderType+1 (0 = none/-1, 1 = 0, 2 = 1) ; 18 mip enable ; 19 alpha-cutoff≠0 ; 20-23 / 24-27 / 28-31 block-local x / y / z (0..15) within the section.
 - In Iris mode the vanilla bits that used to live in `V.y` 16-18 (cutoff idx, mip) are gone: Q bit 18 = mip, Q bit 19 = cutout (0.1 cutoff semantics; the pack FS does its own alpha test anyway).
@@ -81,6 +81,9 @@ non-`nvd_` globals, B must provide Iris-variant copies under `terrain/iris/` ins
 honouring `NVD_QUADS_PER_MESHLET` and `uniform uint nvd_taskMode;` (0 primary `vis&1` + face culling, 1 temporal `(vis&3)==1`, 2 shadow: ignore visibility,
 skip empty/hidden, conservative clip test, all facings in one bin). Same command buffers / scene UBO as today (shadow uses a separate scene UBO whose
 command-buffer pointers point at the shadow command list — E provides it with identical layout).
+The task stage links into the same program as the pack fragment shader, so it must not declare non-`nvd_` globals either:
+it imports `terrain/iris/task_scene.glsl` (block `NvdTaskScene`, instance `nvd_tscene`, same std140 layout/binding as SceneData),
+never the anonymous `occlusion/scene.glsl` block (whose `fogStart`/`fogEnd`/`MVP`/... members would collide with pack uniforms at link).
 
 ### Fragment stage
 Iris-patched pack FS with converter renames applied (`Result.fragment`). D compiles it unchanged otherwise.

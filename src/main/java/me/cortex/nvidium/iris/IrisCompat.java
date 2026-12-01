@@ -19,6 +19,8 @@ public final class IrisCompat {
     // Pipelines for which a world-renderer reload has already been scheduled (so repeated calls don't spam reloads).
     private static final Set<WorldRenderingPipeline> RELOAD_SCHEDULED = Collections.newSetFromMap(new WeakHashMap<>());
     private static volatile String lastReason = null;
+    // The Iris pipeline that was current when the current RSM decided whether Nvidium is enabled (identity, weakly held).
+    private static java.lang.ref.WeakReference<WorldRenderingPipeline> initPipeline = new java.lang.ref.WeakReference<>(null);
 
     /** Compute IrisMode.extendedFormat/separateAo from Iris BlockRenderingSettings. Called at RSM &lt;init&gt; TAIL.
      *  <p>Additionally, when Nvidium can run and the extended format is on and an Iris pipeline already exists, the pack
@@ -36,10 +38,16 @@ public final class IrisCompat {
         IrisMode.extendedFormat = ext;
         IrisMode.separateAo = sepAo;
 
+        WorldRenderingPipeline wrp = currentPipeline();
+        initPipeline = new java.lang.ref.WeakReference<>(wrp);
+        if (wrp != null && !BLACKLISTED.contains(wrp)) {
+            //The reason shown in the GUI belongs to an earlier pack; don't show it for this one
+            lastReason = null;
+        }
+
         if (!ext || !Nvidium.IS_COMPATIBLE || Nvidium.FORCE_DISABLE) {
             return;
         }
-        WorldRenderingPipeline wrp = currentPipeline();
         if (wrp == null || BLACKLISTED.contains(wrp)) {
             return;
         }
@@ -53,6 +61,40 @@ public final class IrisCompat {
         }
     }
 
+    /**
+     * Called once per renderLayer while Nvidium is disabled for the current RSM. Iris only rebuilds the world renderer
+     * on a pack change when the block-rendering settings change, so switching from a blacklisted pack to a supported
+     * one with the same settings would otherwise leave Nvidium off until F3+A / a dimension change. When the current
+     * pipeline differs from the one the RSM was created for, is not blacklisted and uses the extended vertex format,
+     * a world-renderer reload is queued for the next frame (the new RSM then validates the pack eagerly; a failure
+     * there blacklists without another reload, so this cannot loop).
+     */
+    public static void pollPipelineChangeWhileDisabled() {
+        if (!Nvidium.IS_COMPATIBLE || Nvidium.FORCE_DISABLE) {
+            return;
+        }
+        WorldRenderingPipeline wrp = currentPipeline();
+        if (wrp == null || wrp == initPipeline.get()) {
+            return;
+        }
+        initPipeline = new java.lang.ref.WeakReference<>(wrp);
+        if (BLACKLISTED.contains(wrp)) {
+            return;
+        }
+        boolean ext;
+        try {
+            ext = BlockRenderingSettings.INSTANCE.shouldUseExtendedVertexFormat();
+        } catch (Throwable t) {
+            return;
+        }
+        if (!ext) {
+            return;
+        }
+        lastReason = null;
+        Nvidium.LOGGER.info("[Nvidium/Iris] Shaderpack changed while Nvidium was disabled; reloading the world renderer to re-enable it");
+        scheduleWorldRendererReload();
+    }
+
     /** True when the current Iris pipeline was blacklisted (Nvidium must disable itself for it). */
     public static boolean isCurrentPipelineBlacklisted() {
         WorldRenderingPipeline wrp = currentPipeline();
@@ -60,7 +102,7 @@ public final class IrisCompat {
     }
 
     /** Blacklist the current pipeline, log + dump debug info, show reason in GUI, and schedule a world renderer reload
-     *  (MinecraftClient.execute(worldRenderer::reload)) so Nvidium falls back to Sodium+Iris. Safe to call repeatedly. */
+     *  (queued with MinecraftClient.send, runs before the next frame) so Nvidium falls back to Sodium+Iris. Safe to call repeatedly. */
     public static void blacklistCurrent(String reason, Throwable cause) {
         WorldRenderingPipeline wrp = currentPipeline();
         if (wrp == null) {
@@ -80,20 +122,29 @@ public final class IrisCompat {
             IrisDebugDump.write("blacklist", "log", "Nvidium disabled for this shaderpack.\nReason: " + reason + "\n\n" + IrisDebugDump.stackTrace(cause));
         }
         if (scheduleReload && RELOAD_SCHEDULED.add(wrp)) {
-            try {
-                MinecraftClient mc = MinecraftClient.getInstance();
-                mc.execute(() -> {
-                    try {
-                        if (mc.worldRenderer != null) {
-                            mc.worldRenderer.reload();
-                        }
-                    } catch (Throwable t) {
-                        Nvidium.LOGGER.error("[Nvidium/Iris] World renderer reload after blacklist failed", t);
+            scheduleWorldRendererReload();
+        }
+    }
+
+    /**
+     * Queues WorldRenderer.reload() for the next MinecraftClient.runTasks(). Must NOT use mc.execute(): on the render
+     * thread outside a task that runs the reload inline, i.e. it would destroy the RSM / NvidiumWorldRenderer while
+     * the caller is still in the middle of drawing with it. send() always enqueues.
+     */
+    private static void scheduleWorldRendererReload() {
+        try {
+            MinecraftClient mc = MinecraftClient.getInstance();
+            mc.send(() -> {
+                try {
+                    if (mc.worldRenderer != null) {
+                        mc.worldRenderer.reload();
                     }
-                });
-            } catch (Throwable t) {
-                Nvidium.LOGGER.error("[Nvidium/Iris] Failed to schedule world renderer reload", t);
-            }
+                } catch (Throwable t) {
+                    Nvidium.LOGGER.error("[Nvidium/Iris] Deferred world renderer reload failed", t);
+                }
+            });
+        } catch (Throwable t) {
+            Nvidium.LOGGER.error("[Nvidium/Iris] Failed to schedule world renderer reload", t);
         }
     }
 

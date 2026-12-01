@@ -84,6 +84,14 @@ public class NvidiumWorldRenderer {
 
     public void reloadShaders() {
         renderPipeline.reloadShaders();
+        if (IrisCheck.IRIS_LOADED) {
+            //The Iris programs bake in config-dependent defines (STATISTICS_*, ...), rebuild them lazily on next use
+            try {
+                IrisTerrainPrograms.deleteAll();
+            } catch (Throwable t) {
+                Nvidium.LOGGER.error("Failed to delete Iris terrain programs", t);
+            }
+        }
     }
 
     public void renderFrame(Viewport viewport, ChunkRenderMatrices matrices, double x, double y, double z) {

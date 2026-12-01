@@ -134,17 +134,24 @@ public final class XhfpRepacker {
 
         int byte6;
         int rgb;
+        int block4, sky4;
         if (separateAo) {
             byte6 = color >>> 24;
             rgb = color & 0xFFFFFF;
+            //Only the high nibble is stored in this mode. Smooth lighting averages 4 corners, so the low nibble often
+            // carries quarter levels: round to the nearest level instead of truncating (halves the error, no darkening bias)
+            block4 = Math.min(15, (block8 + 8) >> 4);
+            sky4 = Math.min(15, (sky8 + 8) >> 4);
         } else {
             byte6 = (block8 & 15) | ((sky8 & 15) << 4);
             rgb = premultiplyColor(color);
+            block4 = block8 >> 4;
+            sky4 = sky8 >> 4;
         }
 
         MemoryUtil.memPutInt(dst, xy);
         MemoryUtil.memPutInt(dst + 4, z | (byte6 << 16) | ((qByte & 0xFF) << 24));
-        MemoryUtil.memPutInt(dst + 8, rgb | ((block8 >> 4) << 24) | ((sky8 >> 4) << 28));
+        MemoryUtil.memPutInt(dst + 8, rgb | (block4 << 24) | (sky4 << 28));
         MemoryUtil.memPutInt(dst + 12, uv);
     }
 

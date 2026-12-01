@@ -5,8 +5,8 @@
 // Defines: NVD_QUADS_PER_MESHLET (required; MUST equal the mesh stage's value)
 //          NVD_SHADOW_CLIP_TEST (optional, see nvd_sectionOutsideClip)
 //          STATISTICS_SECTIONS / STATISTICS_QUADS (as the vanilla task)
-// Uniform: nvd_taskMode  0 = primary  (sectionVisibility bit0, per-face culling)
-//                        1 = temporal ((sectionVisibility & 3) == 1, per-face culling)
+// Uniform: nvd_taskMode  0 = primary  (nvd_tscene.sectionVisibility bit0, per-face culling)
+//                        1 = temporal ((nvd_tscene.sectionVisibility & 3) == 1, per-face culling)
 //                        2 = shadow   (no visibility, skip hidden/empty, all 7 facings in one bin)
 
 #extension GL_ARB_shading_language_include : enable
@@ -20,7 +20,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-#import <nvidium:occlusion/scene.glsl>
+#import <nvidium:terrain/iris/task_scene.glsl>
 
 #ifndef NVD_QUADS_PER_MESHLET
 #error NVD_QUADS_PER_MESHLET must be defined (8 or 4) and match the mesh stage
@@ -134,7 +134,7 @@ void populateTasksAllFaces(uvec4 ranges) {
 }
 
 bool shouldRenderVisible(uint sectionId) {
-    uint vis = uint(sectionVisibility[sectionId]);
+    uint vis = uint(nvd_tscene.sectionVisibility[sectionId]);
     if (nvd_taskMode == 1u) {
         //If the section was not visible last frame but is visible this frame, render it
         return (vis & 3u) == 1u;
@@ -152,14 +152,14 @@ void main() {
         return;
     }
 
-    ivec4 header = sectionData[sectionId].header;
-    uvec4 ranges = uvec4(sectionData[sectionId].renderRanges);
+    ivec4 header = nvd_tscene.sectionData[sectionId].header;
+    uvec4 ranges = uvec4(nvd_tscene.sectionData[sectionId].renderRanges);
 
     ivec3 chunk = ivec3(header.xyz)>>8;
     chunk.y &= 0x1ff;
     chunk.y <<= 32-9;
     chunk.y >>= 32-9;
-    chunk -= chunkPosition.xyz;
+    chunk -= nvd_tscene.chunkPosition.xyz;
 
     origin = vec3(chunk<<4);
     baseOffset = uint(header.w);
@@ -178,13 +178,13 @@ void main() {
 
     #ifdef STATISTICS_SECTIONS
     if (nvd_taskMode == 0u) {
-        atomicAdd(statistics_buffer+1, 1);
+        atomicAdd(nvd_tscene.statistics_buffer+1, 1);
     }
     #endif
 
     populateTasksCulled(chunk, ranges);
 
     #ifdef STATISTICS_QUADS
-    atomicAdd(statistics_buffer+2, quadCount);
+    atomicAdd(nvd_tscene.statistics_buffer+2, quadCount);
     #endif
 }

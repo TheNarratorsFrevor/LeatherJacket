@@ -121,8 +121,10 @@ public class XhfpRepackerTest {
             check((vw & 0xFFFF) == (encodeBlockTexture(v.u) & 0xFFFF), tag + " u");
             check((vw >>> 16) == (encodeBlockTexture(v.v) & 0xFFFF), tag + " v");
             int bl8 = v.light & 0xFF, sl8 = (v.light >>> 16) & 0xFF;
-            check(((vz >>> 24) & 15) == bl8 >> 4, tag + " block light hi");
-            check(((vz >>> 28) & 15) == sl8 >> 4, tag + " sky light hi");
+            int expBl4 = separateAo ? Math.min(15, (bl8 + 8) >> 4) : bl8 >> 4;
+            int expSl4 = separateAo ? Math.min(15, (sl8 + 8) >> 4) : sl8 >> 4;
+            check(((vz >>> 24) & 15) == expBl4, tag + " block light hi");
+            check(((vz >>> 28) & 15) == expSl4, tag + " sky light hi");
             int b6 = (vy >>> 16) & 0xFF;
             if (separateAo) {
                 check(b6 == (v.color >>> 24), tag + " ao byte");

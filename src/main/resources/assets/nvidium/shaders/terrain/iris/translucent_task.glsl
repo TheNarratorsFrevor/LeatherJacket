@@ -7,8 +7,8 @@
 //          TRANSLUCENCY_SORTING_QUADS is IGNORED here: the Iris mesh wrapper never swaps quads on the GPU,
 //          quad order comes from the build-time CPU sort.
 //          NVD_SHADOW_CLIP_TEST (optional, see task_shadow_cull.glsl)
-// Uniform: nvd_taskMode  0 = primary  (sectionVisibility bit0)
-//                        1 = temporal ((sectionVisibility & 3) == 1)
+// Uniform: nvd_taskMode  0 = primary  (nvd_tscene.sectionVisibility bit0)
+//                        1 = temporal ((nvd_tscene.sectionVisibility & 3) == 1)
 //                        2 = shadow   (no visibility, no sort redirect, skip hidden/empty)
 
 #extension GL_ARB_shading_language_include : enable
@@ -22,7 +22,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-#import <nvidium:occlusion/scene.glsl>
+#import <nvidium:terrain/iris/task_scene.glsl>
 
 #ifndef NVD_QUADS_PER_MESHLET
 #error NVD_QUADS_PER_MESHLET must be defined (8 or 4) and match the mesh stage
@@ -42,7 +42,7 @@ taskNV out Task {
 };
 
 bool shouldRenderVisible(uint sectionId) {
-    uint vis = uint(sectionVisibility[sectionId]);
+    uint vis = uint(nvd_tscene.sectionVisibility[sectionId]);
     if (nvd_taskMode == 1u) {
         return (vis & 3u) == 1u;
     }
@@ -56,7 +56,7 @@ void main() {
     #ifdef TRANSLUCENCY_SORTING_SECTIONS
     if (!shadow) {
         //Compute indirection for translucency sorting (far -> near within the region)
-        ivec4 sortHeader = sectionData[sectionId].header;
+        ivec4 sortHeader = nvd_tscene.sectionData[sectionId].header;
         sectionId &= ~0xFFu;
         sectionId |= uint((sortHeader.y>>18)&0xFF);
     }
@@ -67,18 +67,18 @@ void main() {
         return;
     }
 
-    ivec4 header = sectionData[sectionId].header;
+    ivec4 header = nvd_tscene.sectionData[sectionId].header;
     uint baseDataOffset = uint(header.w);
     ivec3 chunk = ivec3(header.xyz)>>8;
     chunk.y &= 0x1ff;
     chunk.y <<= 32-9;
     chunk.y >>= 32-9;
-    chunk -= chunkPosition.xyz;
+    chunk -= nvd_tscene.chunkPosition.xyz;
 
     originAndBaseData.xyz = vec3(chunk<<4);
     originAndBaseData.w = uintBitsToFloat(baseDataOffset);
 
-    quadCount = uint((sectionData[sectionId].renderRanges.w>>16)&0xFFFF);
+    quadCount = uint((nvd_tscene.sectionData[sectionId].renderRanges.w>>16)&0xFFFF);
 
     if (shadow && (((header.y >> 17) & 1) != 0 || quadCount == 0u || nvd_sectionOutsideClip(header, chunk))) {
         quadCount = 0;
@@ -91,7 +91,7 @@ void main() {
 
     #ifdef STATISTICS_QUADS
     if (!shadow) {
-        atomicAdd(statistics_buffer+2, quadCount);
+        atomicAdd(nvd_tscene.statistics_buffer+2, quadCount);
     }
     #endif
 }

@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static org.lwjgl.opengl.NVRepresentativeFragmentTest.GL_REPRESENTATIVE_FRAGMENT_TEST_NV;
 import static org.lwjgl.opengl.NVUniformBufferUnifiedMemory.GL_UNIFORM_BUFFER_UNIFIED_NV;
 import static org.lwjgl.opengl.NVVertexBufferUnifiedMemory.GL_ELEMENT_ARRAY_UNIFIED_NV;
 import static org.lwjgl.opengl.NVVertexBufferUnifiedMemory.GL_VERTEX_ATTRIB_ARRAY_UNIFIED_NV;
@@ -62,6 +63,9 @@ public final class IrisGlState {
         GL11C.glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
         GL20C.glUseProgram(program);
         GL13C.glActiveTexture(activeTexture);
+        //Nvidium's occlusion passes enable this; Iris/Sodium/vanilla never do, so it must never leak out (it would
+        // drop most fragments of everything drawn afterwards), including when an occlusion pass threw
+        GL11C.glDisable(GL_REPRESENTATIVE_FRAGMENT_TEST_NV);
     }
 
     /** Idempotent: makes sure none of the NV unified-memory client states leak out of Nvidium code. */

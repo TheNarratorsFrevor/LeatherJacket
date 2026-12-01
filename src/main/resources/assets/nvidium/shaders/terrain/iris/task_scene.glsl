@@ -1,0 +1,42 @@
+// Nvidium x Iris: scene UBO for the Iris task shaders (terrain/iris/task.glsl, translucent_task.glsl).
+//
+// Byte-identical std140 layout to `SceneData` in occlusion/scene.glsl (binding 0, resolved through
+// glBufferAddressRangeNV(GL_UNIFORM_BUFFER_ADDRESS_NV, 0, ...)), but declared with an instance name.
+// The task stage is linked into the same program as the shader pack's fragment shader, so an
+// anonymous block would turn MVP, fogStart, fogEnd, chunkPosition, ... into program-global uniform
+// names and collide with pack uniforms of the same name (Iris's fogStart/fogEnd, for example),
+// which fails the link. Access everything through nvd_tscene.<member>.
+
+struct nvd_Section {
+    ivec4 header;
+    ivec4 renderRanges;
+};
+
+struct nvd_Region {
+    uint64_t a;
+    uint64_t b;
+};
+
+layout(std140, binding = 0) uniform NvdTaskScene {
+    mat4 MVP;                                          //   0
+    ivec4 chunkPosition;                               //  64
+    vec4 subchunkOffset;                               //  80
+    vec4 fogColour;                                    //  96
+
+    readonly restrict uint16_t *regionIndicies;        // 112
+    readonly restrict nvd_Region *regionData;          // 120
+    readonly restrict nvd_Section *sectionData;        // 128
+    readonly restrict uint8_t *regionVisibility;       // 136
+    readonly restrict uint8_t *sectionVisibility;      // 144
+    readonly restrict uvec2 *terrainCommandBuffer;     // 152
+    readonly restrict uvec2 *translucencyCommandBuffer;// 160
+    readonly restrict uint16_t *sortingRegionList;     // 168
+    readonly restrict uvec4 *terrainData;              // 176
+    uint32_t *statistics_buffer;                       // 184
+
+    float fogStart;                                    // 192
+    float fogEnd;                                      // 196
+    bool isCylindricalFog;                             // 200
+    uint16_t regionCount;                              // 204
+    uint8_t frameId;                                   // 206
+} nvd_tscene;

@@ -119,6 +119,16 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Inject(method = "renderLayer", at = @At("HEAD"), cancellable = true)
     public void renderLayer(ChunkRenderMatrices matrices, TerrainRenderPass pass, double x, double y, double z, CallbackInfo ci) {
+        if (!Nvidium.IS_ENABLED) {
+            if (IrisCheck.IRIS_LOADED && pass == DefaultTerrainRenderPasses.SOLID) {
+                try {
+                    IrisCompat.pollPipelineChangeWhileDisabled();
+                } catch (Throwable t) {
+                    Nvidium.LOGGER.error("Nvidium: failed to poll the Iris pipeline", t);
+                }
+            }
+            return;
+        }
         if (Nvidium.IS_ENABLED) {
             ci.cancel();
             if (IrisMode.isActive()) {

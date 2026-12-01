@@ -84,6 +84,19 @@ public class IrisTerrainRasterizer extends Phase {
         }
     }
 
+    /** True when the current Iris pipeline is blacklisted: Nvidium must not draw (or run its occlusion passes) for it
+     *  any more; a world-renderer reload to Sodium+Iris is queued for the next frame. Never throws. */
+    public static boolean isCurrentBlacklisted() {
+        if (!IrisCheck.IRIS_LOADED) {
+            return false;
+        }
+        try {
+            return IrisCompat.isCurrentPipelineBlacklisted();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** Blacklists the current Iris pipeline (Nvidium falls back to Sodium+Iris after the scheduled reload). Never throws. */
     public static void blacklist(String reason, Throwable cause) {
         IrisGlState.warnOnce("blacklist:" + reason, "Nvidium: disabling for the current shaderpack: " + reason, cause);

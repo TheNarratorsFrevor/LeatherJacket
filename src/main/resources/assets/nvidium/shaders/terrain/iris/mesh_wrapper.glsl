@@ -159,10 +159,17 @@ uvec2 nvd_decodeRawUV(uvec4 nvd_v) {
 
 // What a GL_BYTE normalized attribute delivers for a value Iris packed with NormI8.pack():
 // Java `(int)(x * 127)` (truncation towards zero), then GL snorm decode max(c / 127, -1).
+// Java's sqrt/division are correctly rounded, so an axis-aligned component is exactly +-1 there and packs to +-127.
+// GPU sqrt/division/inversesqrt are approximate (a few ulp), which can give 0.99999994 -> 126. Values within a few
+// ulp of +-1 are therefore snapped to +-1 first. (A true component in [0.9999995, 1) would need a face tilted by
+// less than ~0.06 degrees off an axis; block models don't produce those.)
+const float NVD_SNORM_SNAP = 0.9999995;
 float nvd_snorm8(float nvd_x) {
+    nvd_x = abs(nvd_x) >= NVD_SNORM_SNAP ? sign(nvd_x) : nvd_x;
     return trunc(clamp(nvd_x, -1.0, 1.0) * 127.0) * (1.0 / 127.0);
 }
 vec3 nvd_snorm8(vec3 nvd_x) {
+    nvd_x = mix(nvd_x, sign(nvd_x), greaterThanEqual(abs(nvd_x), vec3(NVD_SNORM_SNAP)));
     return trunc(clamp(nvd_x, -1.0, 1.0) * 127.0) * (1.0 / 127.0);
 }
 
@@ -214,10 +221,13 @@ vec4 nvd_tangent(vec3 nvd_n, vec3 nvd_p0, vec3 nvd_p1, vec3 nvd_p2, vec2 nvd_uv0
     return vec4(nvd_t, nvd_w);
 }
 
-// Emulates the XHFP at_midBlock bytes: Java `(int)((local + 0.5 - pos) * 64) & 0xFF`, read back as a
-// signed non-normalized GL_BYTE.
-vec3 nvd_midBlock(uvec3 nvd_local, vec3 nvd_pos) {
-    ivec3 nvd_m = ivec3(trunc((vec3(nvd_local) + 0.5 - nvd_pos) * 64.0));
+// Emulates the XHFP at_midBlock bytes: Iris computes Java `(int)((worldBlock + 0.5f - pos) * 64) & 0xFF` with the
+// WORLD block coordinate and the section-relative vertex position, read back as a signed non-normalized GL_BYTE.
+// The world coordinate matters: truncation towards zero rounds differently depending on the sign of the full value,
+// so using the section-local block would be off by 1/64 on about half of all vertices.
+vec3 nvd_midBlock(ivec3 nvd_worldBlock, vec3 nvd_pos) {
+    precise vec3 nvd_d = (vec3(nvd_worldBlock) + 0.5) - nvd_pos;
+    ivec3 nvd_m = ivec3(trunc(nvd_d * 64.0));
     nvd_m = (nvd_m << 24) >> 24;
     return vec3(nvd_m);
 }
@@ -318,7 +328,9 @@ void main() {
     nvd_attr_mc_Entity = vec4(float(nvd_blockId), float(nvd_renderType), 0.0, 1.0);
     // ignoreMidBlock is only set for voxelized light blocks (renderType 0): the bytes are 0 there.
     // 3-component attribute: GL supplies w = 1.
-    nvd_attr_at_midBlock = vec4(nvd_renderType == 0 ? vec3(0.0) : nvd_midBlock(nvd_local, nvd_ps), 1.0);
+    // World block = camera chunk * 16 + section origin (relative to the camera chunk) + section-local block.
+    ivec3 nvd_worldBlock = (nvd_scene.nvd_chunkPosition.xyz << 4) + ivec3(nvd_sectionOrigin()) + ivec3(nvd_local);
+    nvd_attr_at_midBlock = vec4(nvd_renderType == 0 ? vec3(0.0) : nvd_midBlock(nvd_worldBlock, nvd_ps), 1.0);
 
     // gl_VertexID % 4 == corner, like Sodium's non-indexed quads
     iris_VertexID = int(nvd_vbase + nvd_corner);

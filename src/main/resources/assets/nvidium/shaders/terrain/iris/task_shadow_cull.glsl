@@ -1,5 +1,5 @@
 // Nvidium x Iris: optional per-section clip test for the shadow task mode (nvd_taskMode == 2).
-// Imported by terrain/iris/task.glsl and terrain/iris/translucent_task.glsl after occlusion/scene.glsl.
+// Imported by terrain/iris/task.glsl and terrain/iris/translucent_task.glsl after terrain/iris/task_scene.glsl.
 //
 // The test transforms the 8 corners of the section's block AABB by the scene MVP (for the shadow
 // pass: shadowProjection * shadowModelView * translate(subchunk delta)) and rejects the section only
@@ -31,7 +31,7 @@ bool nvd_sectionOutsideClip(ivec4 header, ivec3 relChunk) {
     uint outside = 0x3Fu;
     for (int i = 0; i < 8; i++) {
         vec3 c = vec3((i & 1) != 0 ? hi.x : lo.x, (i & 2) != 0 ? hi.y : lo.y, (i & 4) != 0 ? hi.z : lo.z);
-        vec4 p = MVP * vec4(c, 1.0);
+        vec4 p = nvd_tscene.MVP * vec4(c, 1.0);
         float w = p.w * NVD_SHADOW_CLIP_SLACK;
         uint o = 0u;
         o |= (p.x < -w) ? 1u : 0u;
