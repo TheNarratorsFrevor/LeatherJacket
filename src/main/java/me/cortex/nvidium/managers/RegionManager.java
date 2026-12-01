@@ -246,6 +246,20 @@ public class RegionManager {
         }
     }
 
+    /**
+     * Number of section task workgroups the region's draw command must emit: (highest allocated section index)+1,
+     * i.e. exactly the value section_raster/task.glsl derives from the GPU region metadata (unpackRegionCount+1).
+     * Only consistent with the GPU copy after {@link #commitChanges()}. Returns 0 when the region does not exist.
+     */
+    public int regionCommandCount(int regionId) {
+        var region = this.regions[regionId];
+        if (region == null || region.count == 0) {
+            return 0;
+        }
+        int lastIdx = region.freeIndices.previousClearBit(255);
+        return Math.max(lastIdx, 0) + 1;
+    }
+
     public int distance(int regionId, int camChunkX, int camChunkY, int camChunkZ) {
         var region = this.regions[regionId];
         return  (Math.abs((region.rx<<3)+4-camChunkX)+

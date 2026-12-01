@@ -3,6 +3,9 @@ package me.cortex.nvidium.mixin.sodium;
 import it.unimi.dsi.fastutil.longs.Long2ReferenceMap;
 import me.cortex.nvidium.Nvidium;
 import me.cortex.nvidium.NvidiumWorldRenderer;
+import me.cortex.nvidium.iris.IrisCompat;
+import me.cortex.nvidium.iris.IrisMode;
+import me.cortex.nvidium.renderers.IrisTerrainRasterizer;
 import me.cortex.nvidium.managers.AsyncOcclusionTracker;
 import me.cortex.nvidium.sodiumCompat.INvidiumWorldRendererGetter;
 import me.cortex.nvidium.sodiumCompat.INvidiumWorldRendererSetter;
@@ -45,12 +48,36 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     @Shadow private @NotNull Map<ChunkUpdateType, ArrayDeque<RenderSection>> rebuildLists;
     @Shadow @Final private int renderDistance;
     @Unique private NvidiumWorldRenderer renderer;
-    @Unique private Viewport viewport;
+    @Unique private Viewport viewport;//Main camera viewport
+    @Unique private Viewport nvidium$shadowViewport;//Iris shadow pass viewport (Iris mode only)
 
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void init(ClientWorld world, int renderDistance, CommandList commandList, CallbackInfo ci) {
-        Nvidium.IS_ENABLED = (!Nvidium.FORCE_DISABLE) && Nvidium.IS_COMPATIBLE && IrisCheck.checkIrisShouldDisable();
+        boolean irisBlocked = false;
+        if (IrisCheck.IRIS_LOADED) {
+            try {
+                //Decide Iris mode (IrisMode.extendedFormat/separateAo) for the lifetime of this RSM, before the renderer exists
+                IrisCompat.updateModeAtInit();
+                if (IrisCompat.isCurrentPipelineBlacklisted()) {
+                    irisBlocked = true;
+                    Nvidium.LOGGER.info("Nvidium disabled for the current shaderpack: " + IrisCompat.lastBlacklistReason());
+                } else if (!IrisMode.extendedFormat && IrisCheck.isShaderPackInUse()) {
+                    //A pack pipeline is active but Sodium is not building Iris's extended vertex format: Nvidium cannot
+                    // render it (and the vanilla Nvidium shaders would break the pack), keep the old behaviour of disabling
+                    irisBlocked = true;
+                    Nvidium.LOGGER.warn("Nvidium disabled: shaderpack active without Iris extended vertex format");
+                }
+            } catch (Throwable t) {
+                irisBlocked = true;
+                IrisMode.extendedFormat = false;
+                Nvidium.LOGGER.error("Nvidium: failed to query Iris state, disabling Nvidium for this world renderer", t);
+            }
+        }
+        Nvidium.IS_ENABLED = (!Nvidium.FORCE_DISABLE) && Nvidium.IS_COMPATIBLE && !irisBlocked;
+        if (Nvidium.IS_ENABLED && IrisMode.isActive()) {
+            Nvidium.LOGGER.info("Nvidium rendering terrain through Iris shaderpack programs (separateAo=" + IrisMode.separateAo + ")");
+        }
         if (Nvidium.IS_ENABLED) {
             if (renderer != null)
                 throw new IllegalStateException("Cannot have multiple world renderers");
@@ -73,7 +100,7 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     @Redirect(method = "onSectionRemoved", at = @At(value = "INVOKE", target = "Lme/jellysquid/mods/sodium/client/render/chunk/RenderSection;delete()V"))
     private void deleteSection(RenderSection section) {
         if (Nvidium.IS_ENABLED) {
-            if (Nvidium.config.region_keep_distance == 32) {
+            if (Nvidium.config.effectiveRegionKeepDistance() == 32) {
                 renderer.deleteSection(section);
             }
         }
@@ -82,13 +109,22 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Inject(method = "update", at = @At("HEAD"))
     private void trackViewport(Camera camera, Viewport viewport, int frame, boolean spectator, CallbackInfo ci) {
-        this.viewport = viewport;
+        if (IrisCheck.isIrisShadowPass()) {
+            //Never let the shadow frustum replace the main camera viewport
+            this.nvidium$shadowViewport = viewport;
+        } else {
+            this.viewport = viewport;
+        }
     }
 
     @Inject(method = "renderLayer", at = @At("HEAD"), cancellable = true)
     public void renderLayer(ChunkRenderMatrices matrices, TerrainRenderPass pass, double x, double y, double z, CallbackInfo ci) {
         if (Nvidium.IS_ENABLED) {
             ci.cancel();
+            if (IrisMode.isActive()) {
+                nvidium$renderLayerIris(matrices, pass, x, y, z);
+                return;
+            }
             pass.startDrawing();
             if (pass == DefaultTerrainRenderPasses.SOLID) {
                 renderer.renderFrame(viewport, matrices, x, y, z);
@@ -96,6 +132,31 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
                 renderer.renderTranslucent();
             }
             pass.endDrawing();
+        }
+    }
+
+    //Iris mode: IrisTerrainProgram.begin()/end() do pass.startDrawing()/endDrawing() and the framebuffer binds themselves
+    @Unique
+    private void nvidium$renderLayerIris(ChunkRenderMatrices matrices, TerrainRenderPass pass, double x, double y, double z) {
+        try {
+            if (IrisCheck.isIrisShadowPass()) {
+                if (pass == DefaultTerrainRenderPasses.SOLID) {
+                    renderer.renderShadowIris(nvidium$shadowViewport, matrices, pass, false, x, y, z);
+                } else if (pass == DefaultTerrainRenderPasses.TRANSLUCENT) {
+                    renderer.renderShadowIris(nvidium$shadowViewport, matrices, pass, true, x, y, z);
+                }
+                //CUTOUT: drawn together with SOLID
+            } else {
+                if (pass == DefaultTerrainRenderPasses.SOLID) {
+                    renderer.renderFrameIris(viewport, matrices, pass, x, y, z);
+                } else if (pass == DefaultTerrainRenderPasses.TRANSLUCENT) {
+                    renderer.renderTranslucentIris(matrices, pass);
+                }
+                //CUTOUT: drawn together with SOLID
+            }
+        } catch (RuntimeException e) {
+            //Never crash the game from the Iris path: fall back to Sodium+Iris for this pack
+            IrisTerrainRasterizer.blacklist("Nvidium Iris-mode rendering failed: " + e, e);
         }
     }
 

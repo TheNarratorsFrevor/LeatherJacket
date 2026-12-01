@@ -2,6 +2,9 @@ package me.cortex.nvidium.config;
 
 import com.google.common.collect.ImmutableList;
 import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.iris.IrisCompat;
+import me.cortex.nvidium.iris.IrisMode;
+import me.cortex.nvidium.sodiumCompat.IrisCheck;
 import me.cortex.nvidium.sodiumCompat.NvidiumOptionFlags;
 import me.jellysquid.mods.sodium.client.gui.options.*;
 import me.jellysquid.mods.sodium.client.gui.options.control.ControlValueFormatter;
@@ -15,6 +18,17 @@ import java.util.List;
 
 public class ConfigGuiBuilder {
     private static final NvidiumConfigStore store = new NvidiumConfigStore();
+
+    private static String blacklistReason() {
+        if (!IrisCheck.IRIS_LOADED) {
+            return null;
+        }
+        try {
+            return IrisCompat.lastBlacklistReason();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
     public static void addNvidiumGui(List<OptionPage> pages) {
         List<OptionGroup> groups = new ArrayList<>();
 
@@ -30,10 +44,15 @@ public class ConfigGuiBuilder {
                 ).build());
 
         if (Nvidium.IS_COMPATIBLE && !Nvidium.IS_ENABLED && !Nvidium.FORCE_DISABLE) {
+            String reason = blacklistReason();
+            String name = reason != null ? "Nvidium disabled: shaderpack unsupported" : "Nvidium disabled for the current shaderpack";
+            String tooltip = reason != null
+                    ? "Nvidium cannot render this shaderpack and fell back to Sodium + Iris. Reason: " + reason
+                    : "Nvidium is disabled for the current shaderpack";
             groups.add(OptionGroup.createBuilder()
                     .add(OptionImpl.createBuilder(boolean.class, store)
-                            .setName(Text.literal("Nvidium disabled due to shaders being loaded"))
-                            .setTooltip(Text.literal("Nvidium disabled due to shaders being loaded"))
+                            .setName(Text.literal(name))
+                            .setTooltip(Text.literal(tooltip))
                             .setControl(TickBoxControl::new)
                             .setImpact(OptionImpact.VARIES)
                             .setBinding((opts, value) -> {}, opts -> false)
@@ -47,7 +66,8 @@ public class ConfigGuiBuilder {
                         .setTooltip(Text.translatable("nvidium.options.region_keep_distance.tooltip"))
                         .setControl(option -> new SliderControl(option, 32, 256, 1, x->Text.literal(x==32?"Vanilla":(x==256?"Keep All":x+" chunks"))))
                         .setImpact(OptionImpact.VARIES)
-                        .setEnabled(Nvidium.IS_ENABLED)
+                        //Iris mode treats region_keep_distance as 32 ("Vanilla")
+                        .setEnabled(Nvidium.IS_ENABLED && !IrisMode.isActive())
                         .setBinding((opts, value) -> opts.region_keep_distance = value, opts -> opts.region_keep_distance)
                         .setFlags()
                         .build()
