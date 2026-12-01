@@ -1,14 +1,17 @@
 package me.cortex.nvidium;
 
 import me.cortex.nvidium.gl.RenderDevice;
+import me.cortex.nvidium.iris.IrisTerrainPrograms;
 import me.cortex.nvidium.managers.AsyncOcclusionTracker;
 import me.cortex.nvidium.managers.SectionManager;
 import me.cortex.nvidium.util.DownloadTaskStream;
+import me.cortex.nvidium.sodiumCompat.IrisCheck;
 import me.cortex.nvidium.util.UploadingBufferStream;
 import me.jellysquid.mods.sodium.client.SodiumClientMod;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.impl.CompactChunkVertex;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
 import net.minecraft.client.render.Camera;
@@ -69,6 +72,14 @@ public class NvidiumWorldRenderer {
         }
 
         sectionManager.destroy();
+
+        if (IrisCheck.IRIS_LOADED) {
+            try {
+                IrisTerrainPrograms.deleteAll();
+            } catch (Throwable t) {
+                Nvidium.LOGGER.error("Failed to delete Iris terrain programs", t);
+            }
+        }
     }
 
     public void reloadShaders() {
@@ -90,6 +101,29 @@ public class NvidiumWorldRenderer {
 
     public void renderTranslucent() {
         this.renderPipeline.renderTranslucent();
+    }
+
+    //Iris mode (IrisMode.isActive()) entry points, see RenderPipeline
+
+    public void renderFrameIris(Viewport viewport, ChunkRenderMatrices matrices, TerrainRenderPass pass, double x, double y, double z) {
+        renderPipeline.renderFrameIris(viewport, matrices, pass, x, y, z);
+
+        if (sectionManager.terrainAreana.getUsedMB()>(max_geometry_memory-50)) {
+            renderPipeline.removeARegion();
+        }
+
+        if (Nvidium.SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER && (System.currentTimeMillis() - last_sample_time) > 60000) {
+            last_sample_time = System.currentTimeMillis();
+            update_allowed_memory();
+        }
+    }
+
+    public void renderTranslucentIris(ChunkRenderMatrices matrices, TerrainRenderPass pass) {
+        this.renderPipeline.renderTranslucentIris(matrices, pass);
+    }
+
+    public void renderShadowIris(Viewport shadowViewport, ChunkRenderMatrices matrices, TerrainRenderPass pass, boolean translucent, double x, double y, double z) {
+        this.renderPipeline.renderShadowIris(shadowViewport, matrices, pass, translucent, x, y, z);
     }
 
     public void deleteSection(RenderSection section) {

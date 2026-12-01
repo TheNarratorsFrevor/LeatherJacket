@@ -4,6 +4,7 @@ import com.google.gson.FieldNamingPolicy;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.iris.IrisMode;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.FileReader;
@@ -35,6 +36,21 @@ public class NvidiumConfig {
             .create();
 
     private NvidiumConfig() {}
+
+    /** region_keep_distance as the renderer should use it. In Iris mode it is treated as 32 ("Vanilla"):
+     *  shaderpacks linearize depth with the vanilla far plane, so terrain beyond the render distance would break them. */
+    public int effectiveRegionKeepDistance() {
+        return IrisMode.isActive() ? 32 : this.region_keep_distance;
+    }
+
+    /** translucency_sorting_level as the renderer should use it. In Iris mode quad sorting is not available
+     *  (the Iris mesh wrapper is vertex-per-thread), so it is clamped to SECTIONS. */
+    public TranslucencySortingLevel effectiveTranslucencySorting() {
+        if (IrisMode.isActive() && this.translucency_sorting_level.ordinal() > TranslucencySortingLevel.SECTIONS.ordinal()) {
+            return TranslucencySortingLevel.SECTIONS;
+        }
+        return this.translucency_sorting_level;
+    }
     public static NvidiumConfig loadOrCreate() {
         var path = getConfigPath();
         if (Files.exists(path)) {
