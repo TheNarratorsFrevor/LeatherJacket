@@ -1,0 +1,88 @@
+# Nvidium × Iris — frozen contracts
+
+Design: `../../notes/synthesis.md` (scratchpad/notes/synthesis.md). Section numbers (§) below refer to it.
+Supporting reports: scratchpad/notes/{nvidium-pipeline,nvidium-geometry,iris-sodium-render,iris-transform}.md.
+Stack: MC 1.20.1 (yarn 1.20.1+build.10), Sodium 0.5.3, Iris 1.6.11+1.20.1 (compileOnly), Java 17.
+Build: `JAVA_HOME=~/.jdks/jdk-17.0.21.1+2 ./gradlew build --no-daemon -q` → `build/libs/`.
+
+Iris-touching classes live ONLY in `me.cortex.nvidium.iris` and are only reached behind `IrisCheck.IRIS_LOADED`
+(except `IrisMode` and `UnsupportedPackException`, which have no Iris imports and are safe everywhere).
+The non-Iris (vanilla Sodium) path must stay byte-for-byte behaviourally identical.
+
+## Ownership (one owner per file; do not edit files you don't own — if you need something, note it in your report)
+
+| Agent | Owns |
+|---|---|
+| A geometry | `sodiumCompat/SodiumResultCompatibility.java`, new `sodiumCompat/XhfpRepacker.java` (+ offline test under `src/test` or a scratch harness) |
+| B GLSL | everything under `shaders/terrain/iris/` |
+| C converter | `iris/MeshShaderConverter.java` (+ helper classes `iris/convert/*`), `build.gradle` dependency lines for glsl-transformer/antlr (compileOnly) |
+| D Iris glue | `iris/IrisTerrainProgram.java`, `iris/IrisTerrainPrograms.java`, `iris/IrisCompat.java`, new `iris/*` helpers not owned by C |
+| E pipeline+shadow | `RenderPipeline.java`, `NvidiumWorldRenderer.java`, `renderers/*` (new `renderers/IrisTerrainRasterizer.java`, new `ShadowPass.java` or `renderers/ShadowPass.java`), `managers/*`, all `mixin/**`, `nvidium.mixins.json`, `config/*`, `sodiumCompat/IrisCheck.java`, `Nvidium.java` |
+| lead | `iris/IrisMode.java`, `iris/UnsupportedPackException.java`, this doc |
+
+## Java contracts
+See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
+- `IrisMode.extendedFormat / separateAo / isActive()` — set by `IrisCompat.updateModeAtInit()` which E calls at RSM `<init>` TAIL before creating the renderer.
+- `IrisCompat`: `updateModeAtInit, isCurrentPipelineBlacklisted, blacklistCurrent(reason, cause), lastBlacklistReason, isShadowPassActive, hasShadowPass`.
+- `IrisTerrainPrograms.current()` → null (no pipeline yet: skip terrain draws this frame) | programs | throws `UnsupportedPackException` (E catches → `IrisCompat.blacklistCurrent`, skip draw).
+- `IrisTerrainProgram.begin(matrices, pass) / rebind() / setTaskMode(mode) / end(pass) / quadsPerMeshlet()`; modes `MODE_PRIMARY=0, MODE_TEMPORAL=1, MODE_SHADOW=2`.
+  `begin` binds the framebuffer for its kind (opaque→terrain solid FB, translucent→translucent FB, shadow*→shadow FB), so E does not bind FBs.
+  For shadow programs `begin` also `RenderSystem.disableCull()`.
+- E sequence per draw: `begin` → enable NV client states + bind scene UBO address → draws (`rebind()` after any Nvidium occlusion program use) → disable NV client states → `end`.
+
+## GPU data contracts
+
+### A → B: vertex record in Iris mode (§5.1) — 16 B/vertex (`uvec4 V`), 4 vertices per quad, unchanged quad layout/ordering
+- `V.x` = x u16 | y u16<<16 ; `V.y` bits 0-15 = z u16 ; (positions decode exactly as today: `p*(32/65536) - 8`)
+- `V.y` bits 16-23 = `!separateAo`: `(blockLight8 & 15) | (skyLight8 & 15)<<4` ; `separateAo`: AO byte (0..255)
+- `V.y` bits 24-31 = byte k (k = vertex index in quad 0..3, LSB first) of the 32-bit per-quad word **Q**
+- `V.z` bits 0-23 = RGB (`!separateAo`: premultiplied by AO like Sodium Compact; `separateAo`: raw RGB) ; bits 24-27 = `blockLight8>>4` ; bits 28-31 = `skyLight8>>4`
+- `V.w` = u u16 | v u16<<16 (normalized /65536, same as today)
+- **Q**: bits 0-15 blockId (u16, 0xFFFF = -1) ; 16-17 renderType+1 (0 = none/-1, 1 = 0, 2 = 1) ; 18 mip enable ; 19 alpha-cutoff≠0 ; 20-23 / 24-27 / 28-31 block-local x / y / z (0..15) within the section.
+- In Iris mode the vanilla bits that used to live in `V.y` 16-18 (cutoff idx, mip) are gone: Q bit 18 = mip, Q bit 19 = cutout (0.1 cutoff semantics; the pack FS does its own alpha test anyway).
+
+### B ↔ C: mesh shader composition (§4)
+Final mesh source is composed by D in this order:
+1. `#version 460 core`, `#extension GL_NV_mesh_shader : require`, `#extension GL_NV_gpu_shader5 : require`, pack extension lines (`Result.extensions`)
+2. `#define NVD_QUADS_PER_MESHLET <8|4>` (+ `#define NVD_TRANSLUCENT` for translucent/shadowTranslucent, `#define NVD_SHADOW` for shadow programs)
+3. B's `terrain/iris/mesh_layout.glsl` — exactly: `layout(local_size_x = NVD_QUADS_PER_MESHLET*4) in; layout(triangles, max_vertices = NVD_QUADS_PER_MESHLET*4, max_primitives = NVD_QUADS_PER_MESHLET*2) out;` (so unsized `out T x[];` arrays declared later are sized)
+4. `Result.body` (converter output)
+5. B's `terrain/iris/mesh_wrapper.glsl` (+ whatever it `#import`s; D resolves `#import <nvidium:...>` via Sodium `ShaderParser` like `ShaderLoader` does, with the same defines) — defines `void main()`.
+
+Names the **converter body** declares (plain globals, no qualifiers) and the wrapper writes before calling `nvd_assignAttributes(); iris_vertMain();`:
+```glsl
+vec3  nvd_in_pos;      // camera-relative position (what Iris getVertexPosition().xyz yields for Sodium)
+vec2  nvd_in_uv;       // normalized atlas uv (u16/65536)
+ivec2 nvd_in_light;    // block,sky light 0..255 (Sodium a_LightCoord semantics)
+vec4  nvd_in_color;    // what Sodium _vert_init puts in _vert_color (rgb, a = ao when separateAo else 1)
+vec4  nvd_attr_iris_Normal;      // xyz normalized face normal, w 0
+vec4  nvd_attr_at_tangent;       // xyz tangent, w = ±1
+vec4  nvd_attr_mc_midTexCoord;   // xy = EXACT value the GL attribute mc_midTexCoord delivers for Iris's XHFP format, zw = 0,1
+vec4  nvd_attr_mc_Entity;        // (blockId, renderType, 0, 1) as the short2 attribute delivers it (non-normalized ints → float)
+vec4  nvd_attr_at_midBlock;      // xyz as the byte attribute delivers it (signed, non-normalized; 0 when renderType == -1 i.e. Q.renderType==0), w 0
+int   iris_VertexID;   // (quadIdx<<2)+corner
+vec4  iris_vs_Position; // written by converted VS (former gl_Position)
+float iris_vs_PointSize;
+```
+The converter replaces `_vert_init()`'s body to read `nvd_in_*` (and `_draw_id = 0u`), replaces `u_RegionOffset` with `vec3(0)`,
+and `nvd_assignAttributes()` assigns every former `in` attribute from the matching `nvd_attr_*` (or `nvd_in_*` for `a_Color/a_TexCoord/a_LightCoord`;
+`a_PosId` → `uvec4(0)`), converting from canonical vec4 to the declared type; unknown attributes get `vec4(0,0,0,1)` converted + a logged warning.
+`nvd_copyOut(uint slot)` copies every former `out` varying into its mesh output array element `[slot]`.
+The wrapper writes `gl_MeshVerticesNV[slot].gl_Position = iris_vs_Position;` itself, plus indices and `gl_PrimitiveCountNV`.
+**Reserved prefix**: the wrapper only declares names starting with `nvd_` / `NVD_` (and the frozen names above are declared ONLY by the body).
+The wrapper must not declare anything else at global scope that could collide with pack code (pack may use `origin`, `fogStart`, `Vertex`, ...):
+use block name `NvdMeshScene` instance `nvd_scene` for the scene UBO (std140 binding 0, byte-identical to `occlusion/scene.glsl` SceneData), and payload
+`taskNV in Task { ... } nvd_task;` (block name and member list identical to the task shader's `Task` block). If `#import`ed Nvidium files declare
+non-`nvd_` globals, B must provide Iris-variant copies under `terrain/iris/` instead.
+
+### B: task shaders
+`terrain/iris/task.glsl` (opaque) and `terrain/iris/translucent_task.glsl`, full standalone programs (version + extensions + imports),
+honouring `NVD_QUADS_PER_MESHLET` and `uniform uint nvd_taskMode;` (0 primary `vis&1` + face culling, 1 temporal `(vis&3)==1`, 2 shadow: ignore visibility,
+skip empty/hidden, conservative clip test, all facings in one bin). Same command buffers / scene UBO as today (shadow uses a separate scene UBO whose
+command-buffer pointers point at the shadow command list — E provides it with identical layout).
+
+### Fragment stage
+Iris-patched pack FS with converter renames applied (`Result.fragment`). D compiles it unchanged otherwise.
+
+## Debug
+On any compile/link/convert failure D dumps all stage sources + info logs to `<gameDir>/nvidium-iris-debug/<pack>-<program>-*.{task,mesh,frag,log}`.
