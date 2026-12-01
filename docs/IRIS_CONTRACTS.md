@@ -95,4 +95,63 @@ On any compile/link/convert failure D dumps all stage sources + info logs to `<g
 - `nvd_attr_mc_midTexCoord.xy` = raw u16 quad-average uv (XHFP attribute is UNSIGNED_SHORT, not normalized); `mc_Entity.y` = real signed renderType.
 - Shadow pass: E commits pending section/geometry uploads (`sectionManager.commitChanges()` + `uploadStream.commit()`) before drawing so
   the GPU metadata never points at decommitted geometry; no other main-camera state is touched.
-- Task shaders: shadow-mode clip test is opt-in (`NVD_SHADOW_CLIP_TEST`); culling in shadow relies on E's CPU region test against the shadow viewport.
+- Task shaders: shadow-mode culling is described in "Shadow culling (perf)" below; the legacy compile-time `NVD_SHADOW_CLIP_TEST` path is kept but never defined.
+
+## Shadow culling (perf, owner: B — `ShadowPass.java`, `iris/IrisShadowCullData.java`, `terrain/iris/task_shadow_cull.glsl`, `task_scene.glsl` offset 160)
+
+Two stages, both per shadow frame, both driven by runtime config (no program rebuild, no restart):
+
+1. **CPU, per region** (`ShadowPass.prepare`): the region box (128×64×128) is tested against the Iris frustum through the Sodium
+   viewport (`IViewportTest.isBoxVisible` → Iris `testAab`, unchanged from v0.2.5), then — only when enabled — against the
+   distance cap cube and the light-space XY clip (same rules as the GPU, with the region box + 0.5 block margin).
+2. **GPU, per section** (`nvd_sectionOutsideClip` hook in both task shaders, shadow mode only): full 16³ section box
+   (+0.5 block margin, never the tight geometry box) tested against the shadow cull block.
+
+### Shadow cull block (frozen, 240 B, 16 B aligned)
+Lives in the shadow scene buffer directly after the scene data (`alignUp(SCENE_SIZE,16)`), followed by the shadow region
+index list (scene offset 112 points there). Its address is stored at **scene offset 160 of the SHADOW scene only**
+(`task_scene.glsl` declares it `readonly restrict vec4 *shadowCull`); the main scene keeps the translucency command buffer
+there and no Iris task/mesh shader reads offset 160 outside shadow mode.
+
+| Offset | Content |
+|---|---|
+| 0 | `vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }` (uints as raw bits) |
+| 16 | `vec4 h1 = { vec3 lightDir (unit, world axes, FROM terrain TO light); float distanceCapBlocks (+inf = none) }` |
+| 32 | `vec4 planes[13]` — `(a,b,c,w)`, inside iff `a*x+b*y+c*z+w >= 0`, x/y/z relative to the renderLayer camera |
+
+Flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (wave 2 consumer; set from config already),
+bit3 distance cap, bit4 shadow occlusion results valid (wave 2, never set yet). The shader treats `boxHalf`/cap ≥ 1e30 as "none".
+
+### Iris frustum dispatch (`IrisShadowCullData`, name-based reflection, MethodHandles resolved once, warn-once)
+| Iris frustum class (exact class) | GPU test | Source |
+|---|---|---|
+| `AdvancedShadowCullingFrustum` | box ±`boxCuller.maxDistance` (+inf if `boxCuller == null`) **and** p-vertex test over `planes[0..planeCount)` | Iris `MixinAdvancedShadowCullingFrustum.testAab` |
+| `BoxCullingFrustum` | box only | `MixinBoxCullingFrustum.testAab` |
+| `NonCullingFrustum` | none (bit0 clear) | |
+| `CullEverythingFrustum` | `prepare` returns 0 (nothing drawn) | |
+| `ReversedAdvancedShadowCullingFrustum`, unknown classes, reflection failure, non-finite planes | bit0 clear → region-only culling (v0.2.5 behaviour) | |
+
+Iris tests the section box centre ±8.0 (Sodium `OcclusionCuller`), with no margin; ours is a strict superset (+0.5 block),
+so no section Iris+Sodium would draw is ever culled. Planes/box are relative to the viewport `CameraTransform`; if it differs
+from the renderLayer camera (it does not in Iris 1.6.11) the planes' `w` is shifted exactly and the box widened conservatively.
+
+`lightDir` = `positiveZ` of the shadow model-view (the shadow camera sits at the light looking down −Z, Iris `ShadowMatrices`);
+fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLightPositionInWorldSpace`, normalized), then +Y.
+
+### Config (NvidiumConfig, owner D)
+| Field | Default | Effect |
+|---|---|---|
+| `shadow_section_cull` | true | bit0 (per-section Iris frustum cull). Off = v0.2.5 region-only culling. Pack-invisible (Iris parity). |
+| `shadow_clip_xy` / `shadow_clip_slack` | false / 1.10 | bit1: cull sections/regions whose box is outside the undistorted shadow ortho square ×slack in light-space **X/Y only, never Z**. Slack is clamped to [1, 16]. **May clip distant shadows** with radial distortion (casters outside the square whose receivers map inside along the diagonals) and **breaks cascaded/tiled shadow maps**. |
+| `shadow_distance_cap` | 0 | chunks; bit3: camera-centred cube of ±cap×16 blocks (all 3 axes). Pack-visible (shadows end at the cap). |
+| `shadow_light_face_cull` | false | sets bit2 only (consumer is wave 2, `task.glsl`). |
+
+### Frame cache (§3.2)
+The translucent shadow call reuses the command list/scene/cull block built by the opaque call: `prepare` skips the region
+loop and both uploads when every input is unchanged (last main frameId, viewport identity, `RegionManager.mutationCount()`,
+camera position, projection/model-view, scene refs, config, fog state). `RegionManager.mutationCount` is bumped on every
+section allocate/remove.
+
+### Debug
+`ShadowPass.addDebugInfo(List<String>)` returns two F3 lines (cull kind + flags; regions drawn/tested and culled by
+frustum/cap/xy; builds vs cache reuses). RenderPipeline (A) calls it from `addDebugInfo` in Iris mode.

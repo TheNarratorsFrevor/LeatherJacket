@@ -28,6 +28,17 @@ public class NvidiumConfig {
 
     public StatisticsLoggingLevel statistics_level = StatisticsLoggingLevel.NONE;
 
+    //Perf contract fields (owner: D; mirrored here by B so the shadow-cull code compiles standalone, integrator dedupes)
+    public boolean shadow_section_cull = true;      // safe: per-section Iris shadow frustum cull
+    public boolean iris_split_solid = true;         // safe: solid quads via Iris SOLID program
+    public boolean debug_gl_errors = false;         // safe: per-pass glGetError drains only when on
+    public boolean shadow_clip_xy = false;          // opt-in: light-space XY clip vs pack shadow square
+    public float shadow_clip_slack = 1.10f;
+    public boolean shadow_light_face_cull = false;  // opt-in (wave 2)
+    public int shadow_distance_cap = 0;             // opt-in: chunks; 0 = off
+    public boolean shadow_occlusion_cull = false;   // opt-in experimental (wave 2)
+    public boolean depth_prepass = false;           // opt-in experimental (wave 2)
+
 
     private static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
