@@ -125,7 +125,7 @@ Two stages, both per shadow frame, both driven by runtime config (no program reb
 2. **GPU, per section** (`nvd_sectionOutsideClip` hook in both task shaders, shadow mode only): full 16³ section box
    (+0.5 block margin, never the tight geometry box) tested against the shadow cull block.
 
-### Shadow cull block (frozen, 256 B, 16 B aligned; grown from 240 B by perf2-X)
+### Shadow cull block (frozen, 272 B, 16 B aligned; grown from 240 B by perf2-X (h2) and perf2-W (h3))
 Lives in the shadow scene buffer directly after the scene data (`alignUp(SCENE_SIZE,16)`), followed by the shadow region
 index list (scene offset 112 points there). Its address is stored at **scene offset 160 of the SHADOW scene only**
 (`task_scene.glsl` declares it `readonly restrict vec4 *shadowCull`); the main scene keeps the translucency command buffer
@@ -137,14 +137,17 @@ there and no Iris task/mesh shader reads offset 160 outside shadow mode.
 | 16 | `vec4 h1 = { vec3 lightDir (unit, world axes, FROM terrain TO light); float distanceCapBlocks (+inf = none) }` |
 | 32 | `vec4 planes[13]` — `(a,b,c,w)`, inside iff `a*x+b*y+c*z+w >= 0`, x/y/z relative to the renderLayer camera |
 | 240 | `vec4 h2 = { float keepHalf (Iris reversed voxel keep box, blocks, +inf = keep all; read only with bit6); 0; 0; 0 }` (yzw reserved, written 0) |
+| 256 | `ivec4 h3 = { int originX, originY, originZ (absolute section coords of light-reach grid cell 0); uint size = sx \| sy<<8 \| sz<<16 }` (raw int bits; written only with bit7, else 0) |
 
 Flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (consumer: `nvd_shadowLightFaceDropMask`, opaque
 shadow task only), bit3 distance cap, bit4 shadow occlusion results valid (set only by `ShadowPass.setOcclusionValid` after `ShadowOcclusion` ran for the current command list; consumer `nvd_shadowOccluded`, both shadow tasks; see "Shadow occlusion culling"), bit5 profiler section
 counters (extension, only with `-Dnvidium.profile`: the SHADOW scene's offset 184 (`statistics_buffer`) then points at a
 u32 `{drawn, culled}` slot owned by `ShadowPass.ProfileCounters`; no shadow-mode task path uses offset 184 otherwise). bit6 Iris reversed
 frustum (only with bit0, see the dispatch table), bit7 light-reach cull results valid (allocated for the plan2 §1.1 W1
-agent; no consumer yet; must be set in place like bit4 and is masked by the voxelization guard). Bits 8-31 free.
-Extra cull-block data goes after `h2` (offset 256+), growing `ShadowPass.CULL_BLOCK_SIZE`; the region index list follows the block.
+agent; consumer `nvd_shadowLightUnreached`, both shadow tasks and the shadow occluder task; set per build by `ShadowPass.prepare`
+only while `ShadowLightReach.update` says its result is valid; masked by the voxelization guard; see "Shadow light-reach
+culling"). Bits 8-31 free.
+Extra cull-block data goes after `h3` (offset 272+), growing `ShadowPass.CULL_BLOCK_SIZE`; the region index list follows the block.
 The shader treats `boxHalf`/cap ≥ 1e30 as "none".
 
 ### Iris frustum dispatch (`IrisShadowCullData`, name-based reflection, MethodHandles resolved once, warn-once)
@@ -173,6 +176,7 @@ fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLig
 | `shadow_section_cull` | true | bit0 (per-section Iris frustum cull; with the Iris reversed frustum also bit6). Off = v0.2.5 region-only culling. Pack-invisible (Iris parity). |
 | `shadow_clip_xy` / `shadow_clip_slack` | false / 1.10 | bit1: cull sections/regions whose box is outside the undistorted shadow ortho square ×slack in light-space **X/Y only, never Z**. Slack is clamped to [1, 16]. **May clip distant shadows** with radial distortion (casters outside the square whose receivers map inside along the diagonals) and **breaks cascaded/tiled shadow maps**. |
 | `shadow_distance_cap` | 0 | chunks; bit3: camera-centred cube of ±cap×16 blocks (all 3 axes). Pack-visible (shadows end at the cap). |
+| `shadow_light_reach_cull` | false | opt-in, experimental, meant to be invisible: bit7, see "Shadow light-reach culling". |
 | `shadow_light_face_cull` | false | opt-in, visible: the opaque shadow task drops the axis facings (Sodium order +X,+Y,+Z,-X,-Y,-Z) whose normal points at the light (`dot(n, lightDir) > 1e-3`); the unassigned facing is always kept; translucent shadow is untouched. Changes acne / peter-panning / leaks (Iris disables back-face culling in shadow). |
 
 ### Voxelization guard (plan2 §1.3, owner X: `IrisTerrainPrograms.shadowWritesImages`, `ShadowPass`, Shader Perf page)
@@ -314,3 +318,60 @@ areas there. Sub-texel gaps narrower than one texel centre can be missed by both
 resolved gap open). Geometry outside the undistorted shadow square is never culled (its boxes are forced visible), so cascaded/tiled
 layouts that draw beyond the square keep it; occlusion along the light direction does not depend on the x/y mapping.
 
+
+## Shadow light-reach culling (plan2 §1.1 "W1", config `shadow_light_reach_cull`, default off, experimental)
+Owner: W — `ShadowLightReach.java` (render thread + worker + GPU grid), `util/LightReachSolver.java` (pure search, offline
+test `src/test/.../util/LightReachSolverTest.java`), the bit7 / offset-136 / h3 plumbing in `ShadowPass`,
+`nvd_shadowLightUnreached` in `task_shadow_cull.glsl`, hooks in `MixinRenderSectionManager` (`updateSectionInfo` HEAD) and
+`SectionManager` (eviction / hide listener). With the option off: no `ShadowLightReach` exists (no thread, no buffer; deleted on
+the next shadow frame after toggling off), every hook is one null check, scene offset 136 keeps the main region visibility
+pointer, h3 is zero, bit7 is never set, and `nvd_shadowLightUnreached` returns false after one flag test.
+
+**Data.** A camera-centred grid of at most 33³ sections, one byte per section (1 = no ray of the light cone reaches it),
+index `x + sx*(z + sz*y)` relative to h3's origin, in a private 36 KB GPU buffer (uploaded only when it changes). With bit7
+the SHADOW scene's **offset 136** (`task_scene.glsl` renamed `regionVisibility` → `shadowLightReach`; no Iris task/mesh
+shader ever read it; the main scene still holds region visibility there) points at it. Sections outside the grid are drawn.
+`ShadowOcclusion`'s occlusion scene copies offsets 136/160, so its occluder task skips the same sections.
+
+**Search** (`LightReachSolver`, worker thread, ~5-10 ms for 15-25k sections offline): per section with resident geometry, a
+reverse depth-first search over states "section T emits light through face f", using Sodium's per-section face connectivity
+(`RenderSection.getVisibilityData`, `VisibilityEncoding` bit `from*8+to`, faces in `GraphDirection` order; vanilla
+`ChunkOcclusionDataBuilder` = connectivity through cells that are not `isOpaqueFullCube`, all-connected below 256 closed
+blocks). Steps go only towards the light (travel faces: n·d > -sin 2°) and only through sections in the target's cone tube
+(the target box swept towards the light, inflated by distance × 2°). No memo across targets (it would leak past the tube).
+Budget 4096 states per target, then lit.
+
+**Why the shadow map cannot change.** Every ray of the cone that reaches a culled section passes an opaque full cube
+first (otherwise the cells it crosses form a connectivity chain from a seed to the section inside its tube). The first
+solid point along the ray is a meshed face in a section the ray entered through such a chain, i.e. a drawn section, and it
+is strictly closer to the light than the culled geometry, so the culled geometry never wins the shadow depth test (all three
+packs' shadow z rewrites are monotonic scales). Offline: 3M random cone rays through 60 random block worlds (terrain, carved
+caves, glass, overhangs, light from any elevation incl. exactly vertical and from below), 0 violations.
+
+**Conservative rules (each only keeps more):**
+- Domain = sections that stay inside Iris's shadow box (centred on the viewport camera; shrunk by its offset from the
+  renderLayer camera; NonCulling = unbounded) and the distance cap (when on) for any camera within 16 blocks of the job
+  camera, at most ±256 blocks; outside = lit seed. Above/below the world = seed.
+- Near plane: a section that could be more than 92 blocks towards the light from the camera (Iris's ortho shadow camera sits
+  100 blocks towards the light, near 0.05) is a seed (allows for the 16-block move and the 2° cone).
+- Unbuilt / unloaded / empty sections, and sections where Sodium has geometry that Nvidium does not draw (evicted region,
+  NvidiumAPI hidden) are all-connected.
+- A result is used (bit7) only while the camera is within 16 blocks (L∞) and the light vector within 2° of the job's, the box
+  is at least as large, and the world's section rows are the same. A new job starts after 6 blocks / 0.75° / box change,
+  0.5 s after a connectivity gain or 2 s after a loss (at most one job in flight, launches ≥ 250 ms apart).
+- Changes: `updateSectionInfo` (rebuild, load, unload) runs on the render thread before the next shadow draw. A section inside
+  a live grid whose effective connectivity GAINED a connection (or whose geometry Nvidium dropped / hid) immediately clears
+  every dark section whose cone tube contains it (`LightReachSolver.forceMarkLit`, the exact inverse of the tube test; checked
+  offline against re-solves), also in the result of the job in flight. More than 64 gains between two shadow builds drop
+  the result (bit7 off) until a fresh job finishes. Changes outside every grid are ignored (they are seeds anyway).
+- ShadowPass frame cache key includes `ShadowLightReach.changeSerial()`.
+
+**Auto-off** (F3 `LJ shadow light reach: off (<reason>)`, no jobs, bit7 clear): voxelization guard, Iris frustum kind other
+than Advanced / Box / NonCulling, light-face cull on (the map then relies on back faces that culled sections would provide),
+non-orthographic shadow projection, no client world. A worker error disables it until the option is toggled.
+
+**Known limits.** Packs that discard or move opaque full-cube terrain in the shadow pass (none of BSL / Complementary /
+Sildur's do: Complementary's dithered discard is entity-only, BSL's plants are non-opaque), block models that extend into a
+neighbouring section, and sub-texel rasterisation differences at grazing edges (the same class Iris itself has) are not
+covered. Profiler: culled sections count into the existing shadow `culled` GPU counter (bit5); the F3 line reports
+unreached/target sections, job time, force-cleared sections.

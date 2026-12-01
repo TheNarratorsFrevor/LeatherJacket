@@ -142,6 +142,16 @@ public class NvidiumWorldRenderer {
         this.sectionManager.uploadChunkBuildResult(buildOutput);
     }
 
+    /** Sodium's section map (render thread only), for the opt-in shadow light-reach cull. */
+    public void setSodiumSectionMap(it.unimi.dsi.fastutil.longs.Long2ReferenceMap<RenderSection> map) {
+        this.renderPipeline.setSodiumSectionMap(map);
+    }
+
+    /** Sodium RenderSectionManager.updateSectionInfo HEAD (render thread); no-op unless the light-reach cull is live. */
+    public void onSectionInfoUpdate(RenderSection render, me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionInfo info) {
+        this.renderPipeline.onSectionInfoUpdate(render, info);
+    }
+
     public void addDebugInfo(ArrayList<String> debugInfo) {
         debugInfo.add("Using nvidium renderer: "+ Nvidium.MOD_VERSION);
         debugInfo.add("Memory limit: " + max_geometry_memory + " mb");

@@ -8,13 +8,16 @@
 //      [1] h1 = { vec3 lightDir (unit, world axes, terrain -> light); float distanceCapBlocks (+inf = none) }
 //      [2..14] planes[13] (a, b, c, w): inside iff dot(abc, p) + w >= 0, p relative to the camera
 //      [15] h2 = { float keepHalf (Iris reversed voxel keep box, blocks; read only with bit6); 0, 0, 0 reserved }
+//      [16] h3 = { int originX, originY, originZ (absolute section coords); uint size x | y<<8 | z<<16 } (light-reach
+//                grid, read only with bit7)
 //      flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (nvd_shadowLightFaceDropMask, opaque
 //             task only), bit3 distance cap, bit4 shadow occlusion results valid (nvd_shadowOccluded: scene
 //             offset 144 then points at ShadowOcclusion's private shadow visibility buffer, bit0 = visible),
 //             bit5 profiler section counters (extension; set only with -Dnvidium.profile: statistics_buffer at
 //             scene offset 184 then points at ShadowPass's u32 {drawn, culled} slot; shadow mode never uses it otherwise),
-//             bit6 Iris reversed frustum (only together with bit0), bit7 light-reach results valid (reserved, no
-//             consumer here yet; ShadowPass never sets bits 1-4/7 for packs that voxelize in the shadow pass)
+//             bit6 Iris reversed frustum (only together with bit0), bit7 light-reach results valid
+//             (nvd_shadowLightUnreached: scene offset 136 then points at ShadowLightReach's byte grid; ShadowPass never
+//             sets bits 1-4/7 for packs that voxelize in the shadow pass)
 //    All tests use the FULL 16^3 section box (+NVD_SHADOW_CULL_MARGIN blocks), never the tight geometry box, so
 //    waving / displacement in the pack's shadow vertex shader stays covered.
 //    - Iris frustum (bit0): exactly Iris's Sodium-side test (MixinAdvancedShadowCullingFrustum.testAab):
@@ -194,7 +197,26 @@ bool nvd_shadowOccluded(uint sectionId) {
     return (uint(nvd_tscene.sectionVisibility[sectionId]) & 1u) == 0u;
 }
 
+// ---- opt-in light-reach cull (plan2 §1.1 W1, config shadow_light_reach_cull, cull block flag bit7) ----
+// ShadowLightReach (CPU worker, Sodium section connectivity) marks the sections no light ray within the current cone can
+// reach through non-opaque blocks: their geometry is always behind a drawn opaque face along the light, so it can never
+// win the shadow depth test. Byte grid (1 = unreached) at scene offset 136, origin/size in h3; anything outside the grid
+// is drawn. With bit7 clear nothing is read (strict no-op).
+bool nvd_shadowLightUnreached(ivec3 relChunk) {
+    if ((floatBitsToUint(nvd_tscene.shadowCull[0].z) & NVD_SC_FLAG_LIGHTREACH) == 0u) {
+        return false;
+    }
+    ivec4 g = floatBitsToInt(nvd_tscene.shadowCull[16]);
+    ivec3 dims = (ivec3(g.w) >> ivec3(0, 8, 16)) & 0xFF;
+    ivec3 p = relChunk + nvd_tscene.chunkPosition.xyz - g.xyz;
+    if (any(lessThan(p, ivec3(0))) || any(greaterThanEqual(p, dims))) {
+        return false;
+    }
+    return uint(nvd_tscene.shadowLightReach[p.x + dims.x * (p.z + dims.z * p.y)]) != 0u;
+}
+
 // Hook called by both task shaders in shadow mode only (nvd_tscene.shadowCull is only valid in the shadow scene).
 bool nvd_sectionOutsideClip(ivec4 header, ivec3 relChunk) {
-    return nvd_sectionOutsideShadowCull(relChunk) || nvd_sectionOutsideClipLegacy(header, relChunk);
+    return nvd_sectionOutsideShadowCull(relChunk) || nvd_shadowLightUnreached(relChunk)
+        || nvd_sectionOutsideClipLegacy(header, relChunk);
 }

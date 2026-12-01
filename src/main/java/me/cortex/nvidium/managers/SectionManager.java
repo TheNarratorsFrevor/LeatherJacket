@@ -31,6 +31,10 @@ public class SectionManager {
 
     private final LongSet hiddenSectionKeys = new LongOpenHashSet();
 
+    /** Opt-in shadow light-reach cull only (null otherwise): told when resident geometry disappears without a Sodium
+     *  rebuild (region eviction, hide bit), so light may pass where Sodium's connectivity still says opaque. */
+    private java.util.function.LongConsumer geometryRemovedListener;
+
     public SectionManager(RenderDevice device, long fallbackMemorySize, UploadingBufferStream uploadStream, int quadVertexSize, NvidiumWorldRenderer worldRenderer) {
         int maxRegions = 50_000;
 
@@ -113,6 +117,9 @@ public class SectionManager {
             if (!this.hiddenSectionKeys.add(sectionKey)) {
                 return;
             }
+            if (this.geometryRemovedListener != null) {
+                this.geometryRemovedListener.accept(sectionKey);
+            }
         } else {
             //Do a fast return if the section was not hidden
             if (!this.hiddenSectionKeys.remove(sectionKey)) {
@@ -150,6 +157,20 @@ public class SectionManager {
         this.regionManager.commitChanges();
     }
 
+    /** Nvidium section id of a section key ({@link ChunkSectionPos#asLong}), -1 if it has no resident geometry. */
+    public int sectionIdOf(long sectionKey) {
+        return this.section2id.get(sectionKey);
+    }
+
+    /** True if the section is hidden (NvidiumAPI), i.e. its geometry is never drawn. */
+    public boolean isHiddenKey(long sectionKey) {
+        return this.hiddenSectionKeys.contains(sectionKey);
+    }
+
+    public void setGeometryRemovedListener(java.util.function.LongConsumer listener) {
+        this.geometryRemovedListener = listener;
+    }
+
     public RegionManager getRegionManager() {
         return regionManager;
     }
@@ -163,7 +184,11 @@ public class SectionManager {
         for (int x = X; x < X+8; x++) {
             for (int y = Y; y < Y+4; y++) {
                 for (int z = Z; z < Z+8; z++) {
-                    this.deleteSection(ChunkSectionPos.asLong(x, y, z));
+                    long key = ChunkSectionPos.asLong(x, y, z);
+                    if (this.geometryRemovedListener != null && this.section2id.containsKey(key)) {
+                        this.geometryRemovedListener.accept(key);
+                    }
+                    this.deleteSection(key);
                 }
             }
         }

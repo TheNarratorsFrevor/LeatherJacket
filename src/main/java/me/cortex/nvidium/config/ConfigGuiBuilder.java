@@ -264,6 +264,8 @@ public class ConfigGuiBuilder {
                         (o, v) -> o.shadow_light_face_cull = v, o -> o.shadow_light_face_cull))
                 .add(tick("shadow_occlusion_cull", OptionImpact.HIGH, SHADOW_OCCLUSION_CULL_AVAILABLE, guard,
                         (o, v) -> o.shadow_occlusion_cull = v, o -> o.shadow_occlusion_cull))
+                .add(tick("shadow_light_reach_cull", OptionImpact.MEDIUM, true, guard,
+                        (o, v) -> o.shadow_light_reach_cull = v, o -> o.shadow_light_reach_cull))
                 .add(tick("depth_prepass", OptionImpact.VARIES, DEPTH_PREPASS_AVAILABLE,
                         (o, v) -> o.depth_prepass = v, o -> o.depth_prepass))
                 //Baked into the converted pack VS: rebuild the Iris programs on apply (reloadShaders -> deleteAll)

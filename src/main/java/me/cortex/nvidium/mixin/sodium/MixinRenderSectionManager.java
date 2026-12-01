@@ -17,6 +17,7 @@ import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkUpdateType;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
+import me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionInfo;
 import me.jellysquid.mods.sodium.client.render.chunk.region.RenderRegionManager;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
@@ -82,6 +83,7 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
             if (renderer != null)
                 throw new IllegalStateException("Cannot have multiple world renderers");
             renderer = new NvidiumWorldRenderer(Nvidium.config.async_bfs?new AsyncOcclusionTracker(renderDistance, sectionByPosition, world, rebuildLists):null);
+            renderer.setSodiumSectionMap(sectionByPosition);
             ((INvidiumWorldRendererSetter)regions).setWorldRenderer(renderer);
         }
     }
@@ -105,6 +107,15 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
             }
         }
         section.delete();
+    }
+
+    //Opt-in shadow light-reach cull: connectivity changes (rebuild, load, unload) before the section's state is replaced.
+    // RenderPipeline.onSectionInfoUpdate is a single null check while the option is off.
+    @Inject(method = "updateSectionInfo", at = @At("HEAD"))
+    private void nvidium$sectionInfoUpdate(RenderSection render, BuiltSectionInfo info, CallbackInfo ci) {
+        if (renderer != null) {
+            renderer.onSectionInfoUpdate(render, info);
+        }
     }
 
     @Inject(method = "update", at = @At("HEAD"))

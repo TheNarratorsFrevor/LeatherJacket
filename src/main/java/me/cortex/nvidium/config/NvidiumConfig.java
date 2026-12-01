@@ -50,6 +50,9 @@ public class NvidiumConfig {
     public int shadow_distance_cap = 0;
     /** Light-space occlusion cull of shadow sections (experimental; ShadowOcclusion.java, docs/IRIS_CONTRACTS.md "Shadow occlusion culling"). */
     public boolean shadow_occlusion_cull = false;
+    /** Skip shadow sections no light ray can reach through Sodium's section connectivity (experimental; ShadowLightReach.java,
+     *  docs/IRIS_CONTRACTS.md "Shadow light-reach culling"). */
+    public boolean shadow_light_reach_cull = false;
     /** Depth prepass for gbuffer solid terrain (experimental, opt-in; docs/IRIS_CONTRACTS.md "Depth prepass"). */
     public boolean depth_prepass = false;
     /** Converter: CPU-computed nvd_ModelViewProjectionMatrix for Iris's (iris_ProjectionMatrix * iris_ModelViewMatrix),

@@ -8,7 +8,8 @@
 // which fails the link. Access everything through nvd_tscene.<member>.
 //
 // Offset 160 is retyped (vs SceneData.translucencyCommandBuffer): no Iris task/mesh shader reads it in modes 0/1;
-// in the shadow scene ShadowPass points it at the shadow cull block.
+// in the shadow scene ShadowPass points it at the shadow cull block. Offset 136 is renamed (vs regionVisibility, which
+// no Iris shader reads): in the shadow scene it is the light-reach grid while cull flag bit7 is set.
 
 struct nvd_Section {
     ivec4 header;
@@ -29,7 +30,9 @@ layout(std140, binding = 0) uniform NvdTaskScene {
     readonly restrict uint16_t *regionIndicies;        // 112
     readonly restrict nvd_Region *regionData;          // 120
     readonly restrict nvd_Section *sectionData;        // 128
-    readonly restrict uint8_t *regionVisibility;       // 136
+    // 136: main scene = region visibility (never read by an Iris task/mesh shader). SHADOW scene with cull flag bit7 =
+    //      the light-reach byte grid (ShadowLightReach, see task_shadow_cull.glsl nvd_shadowLightUnreached).
+    readonly restrict uint8_t *shadowLightReach;       // 136
     readonly restrict uint8_t *sectionVisibility;      // 144
     readonly restrict uvec2 *terrainCommandBuffer;     // 152
     // 160: SHADOW scene only = shadow cull block (ShadowPass, 256 B, see terrain/iris/task_shadow_cull.glsl).

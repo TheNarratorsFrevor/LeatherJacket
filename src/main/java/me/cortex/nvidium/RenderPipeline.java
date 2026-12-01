@@ -66,6 +66,9 @@ public class RenderPipeline {
     private IrisTerrainRasterizer irisTerrainRasterizer;
     private ShadowPass shadowPass;
     private ShadowOcclusion shadowOcclusion;//opt-in shadow_occlusion_cull; created lazily, frees itself when off
+    private ShadowLightReach shadowLightReach;//opt-in shadow_light_reach_cull; exists (thread + buffer) only while on
+    private boolean shadowLightReachFailed;
+    private it.unimi.dsi.fastutil.longs.Long2ReferenceMap<me.jellysquid.mods.sodium.client.render.chunk.RenderSection> sodiumSections;
 
     private final IDeviceMappedBuffer sceneUniform;
     static final int SCENE_SIZE = (int) alignUp(4*4*4+4*4+4*4+4+4*4+4*4+8*7+3*4+3+4, 2);
@@ -663,7 +666,7 @@ public class RenderPipeline {
         if (!translucent) {
             shadowPass.beginShadowFrame();//the frame cache only serves the translucent call of the same shadow frame
         }
-        int commandCount = shadowPass.prepare(rm, shadowViewport, crm, px, py, pz, new ShadowPass.MainSceneRefs(
+        int commandCount = shadowPass.prepare(rm, shadowViewport, crm, px, py, pz, shadowLightReachForFrame(), new ShadowPass.MainSceneRefs(
                 rm.getRegionBufferAddress(),
                 rm.getSectionBufferAddress(),
                 regionVisibility.getDeviceAddress(),
@@ -708,6 +711,51 @@ public class RenderPipeline {
         IrisGlState.checkErrorsLogOnce(translucent ? "renderShadowIris/translucent" : "renderShadowIris/opaque");
     }
 
+    void setSodiumSectionMap(it.unimi.dsi.fastutil.longs.Long2ReferenceMap<me.jellysquid.mods.sodium.client.render.chunk.RenderSection> map) {
+        this.sodiumSections = map;
+    }
+
+    /** Sodium updateSectionInfo HEAD (render thread). A null check while shadow_light_reach_cull is off. */
+    void onSectionInfoUpdate(me.jellysquid.mods.sodium.client.render.chunk.RenderSection render,
+                             me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionInfo info) {
+        if (shadowLightReach != null) {
+            shadowLightReach.onSectionInfo(render, info);
+        }
+    }
+
+    /**
+     * The light-reach cull state for this shadow build: created when shadow_light_reach_cull is on (worker thread +
+     * 36 KB GPU grid), deleted as soon as it is off, so the off path holds no thread, no buffer and no hook work.
+     */
+    private ShadowLightReach shadowLightReachForFrame() {
+        boolean on = Nvidium.config != null && Nvidium.config.shadow_light_reach_cull && sodiumSections != null;
+        if (!on) {
+            shadowLightReachFailed = false;//toggling the option off and on retries after a failure
+            deleteShadowLightReach();
+            return null;
+        }
+        if (shadowLightReach == null && !shadowLightReachFailed) {
+            try {
+                final var map = sodiumSections;
+                shadowLightReach = new ShadowLightReach(sectionManager, () -> map);
+                sectionManager.setGeometryRemovedListener(shadowLightReach::onGeometryRemoved);
+            } catch (RuntimeException | LinkageError e) {
+                shadowLightReachFailed = true;
+                IrisGlState.warnOnce("shadowLightReachInit", "LeatherJacket: shadow light-reach cull unavailable: " + e);
+                deleteShadowLightReach();
+            }
+        }
+        return shadowLightReach;
+    }
+
+    private void deleteShadowLightReach() {
+        if (shadowLightReach != null) {
+            sectionManager.setGeometryRemovedListener(null);
+            shadowLightReach.delete();
+            shadowLightReach = null;
+        }
+    }
+
     /** Private shadow visibility buffer address for ShadowPass.prepare (0 unless shadow_occlusion_cull is on and usable). */
     private long shadowOcclusionVisibility(int maxRegions) {
         if (shadowOcclusion == null) {
@@ -724,6 +772,8 @@ public class RenderPipeline {
             shadowOcclusion.delete();
             shadowOcclusion = null;
         }
+
+        deleteShadowLightReach();
 
         if (shadowPass != null) {
             shadowPass.delete();
@@ -778,6 +828,9 @@ public class RenderPipeline {
                 }
                 if (shadowOcclusion != null) {
                     shadowOcclusion.addDebugInfo(info);
+                }
+                if (shadowLightReach != null) {
+                    shadowLightReach.addDebugInfo(info);
                 }
                 String split = IrisTerrainPrograms.currentSplitStatus();
                 if (split != null) {

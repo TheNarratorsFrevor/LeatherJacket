@@ -35,11 +35,13 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  * perf contract), whose address is stored at scene offset 160 of the SHADOW scene only.
  *
  * <pre>
- * cull block (256 B, 16 B aligned, directly after the scene data; region index list follows it):
+ * cull block (272 B, 16 B aligned, directly after the scene data; region index list follows it):
  *   +0   vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
  *   +16  vec4 h1 = { vec3 lightDir (world axes, unit, terrain -> light); float distanceCapBlocks (+inf = none) }
  *   +32  vec4 planes[13]  (a,b,c,w; inside iff dot(abc, p) + w >= 0, p camera-relative to the renderLayer camera)
  *   +240 vec4 h2 = { float keepHalf (Iris reversed voxel keep box, blocks; read only with bit6); 0; 0; 0 (reserved) }
+ *   +256 ivec4 h3 = { int originX, originY, originZ (absolute section coords of light-reach grid cell 0); uint size
+ *                    (x | y<<8 | z<<16) } (read only with bit7; zero otherwise)
  *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid
  *          (set only by {@link #setOcclusionValid} after ShadowOcclusion ran for this command list; scene offset 144
  *          then points at ShadowOcclusion's private shadow visibility buffer instead of the main one),
@@ -47,7 +49,8 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  *          u32 {drawn, culled} slot of {@link ProfileCounters} instead of the main statistics buffer, which no
  *          shadow-mode task path uses),
  *          bit6 Iris reversed frustum (with bit0: sections whose box touches the h2.x keep cube skip the plane test),
- *          bit7 light-reach cull results valid (reserved for the light-reach agent; no consumer yet)
+ *          bit7 light-reach cull results valid ({@link ShadowLightReach}; SHADOW scene offset 136 then points at its
+ *          byte grid, 1 = no light ray reaches the section, indexed x + sx*(z + sz*y) relative to h3's origin)
  *   Voxelization guard (plan2 §1.3): while {@link #voxelGuardReason()} is non-null the effective flags never carry
  *   {@link #VOXEL_GUARDED_FLAGS} (XY clip, light-face cull, distance cap, occlusion, light reach); the config is untouched.
  * </pre>
@@ -57,9 +60,11 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  */
 final class ShadowPass {
     // ---- shadow cull block contract (see class javadoc) ----
-    static final int CULL_BLOCK_SIZE = 32 + IrisShadowCullData.MAX_PLANES * 16 + 16;//256
+    static final int CULL_BLOCK_SIZE = 32 + IrisShadowCullData.MAX_PLANES * 16 + 16 + 16;//272
     /** Byte offset of h2 (keep box) inside the cull block. */
     static final int CULL_H2_OFFSET = 32 + IrisShadowCullData.MAX_PLANES * 16;//240
+    /** Byte offset of h3 (light-reach grid origin + size) inside the cull block. */
+    static final int CULL_H3_OFFSET = CULL_H2_OFFSET + 16;//256
     static final int FLAG_IRIS_CULL = 1;
     static final int FLAG_XY_CLIP = 1 << 1;
     static final int FLAG_LIGHT_FACE_CULL = 1 << 2;
@@ -67,7 +72,7 @@ final class ShadowPass {
     static final int FLAG_SHADOW_OCCLUSION_VALID = 1 << 4;
     static final int FLAG_PROFILE_COUNTERS = 1 << 5;
     static final int FLAG_IRIS_REVERSED = 1 << 6;
-    /** Reserved for the light-reach cull (plan2 §1.1 W1): "light-reach results valid". Masked by the voxel guard. */
+    /** Light-reach cull (plan2 §1.1 W1, {@link ShadowLightReach}) results valid for this build. Masked by the voxel guard. */
     static final int FLAG_LIGHT_REACH_VALID = 1 << 7;
     /** Opt-ins that drop shadow geometry Iris+Sodium would draw: forced off while the voxelization guard fires. */
     static final int VOXEL_GUARDED_FLAGS = FLAG_XY_CLIP | FLAG_LIGHT_FACE_CULL | FLAG_DISTANCE_CAP
@@ -107,6 +112,8 @@ final class ShadowPass {
     private float keyCfgSlack;
     private int keyCfgCap;
     private long keyOccVis;
+    private ShadowLightReach keyReach;
+    private int keyReachSerial;
     /** Scene offset 144 override actually written by the last build (0 when occlusion was not requested or guarded). */
     private long builtOccVis;
     private float keyFogStart, keyFogEnd, keyFogR, keyFogG, keyFogB, keyFogA;
@@ -189,6 +196,8 @@ final class ShadowPass {
         //Here bit4 means "occlusion requested" (cache key + kind read); the uploaded flags never carry it, only
         // setOcclusionValid(true) sets it on the GPU after ShadowOcclusion ran for the command list
         if (cfg.shadow_occlusion_cull) f |= FLAG_SHADOW_OCCLUSION_VALID;
+        //Likewise bit7 means "light reach requested" here; the uploaded flags carry it only while the result is valid
+        if (cfg.shadow_light_reach_cull) f |= FLAG_LIGHT_REACH_VALID;
         return f;
     }
 
@@ -200,9 +209,10 @@ final class ShadowPass {
     }
 
     private boolean cacheHit(RegionManager rm, Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz,
-                             MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, long occVis) {
+                             MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, long occVis, ShadowLightReach reach) {
         return this.cacheValid
                 && this.keyOccVis == occVis
+                && this.keyReach == reach && (reach == null || this.keyReachSerial == reach.changeSerial())
                 && this.keyFrameId == refs.lastFrameId()
                 && this.keyViewport == vp
                 && this.keyMutations == rm.mutationCount()
@@ -218,9 +228,12 @@ final class ShadowPass {
     }
 
     private void storeKey(RegionManager rm, Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz,
-                          MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, long occVis, int count) {
+                          MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, long occVis, int count,
+                          ShadowLightReach reach) {
         this.cacheValid = true;
         this.keyOccVis = occVis;
+        this.keyReach = reach;
+        this.keyReachSerial = reach == null ? 0 : reach.changeSerial();
         this.cachedCount = count;
         this.keyFrameId = refs.lastFrameId();
         this.keyViewport = vp;
@@ -269,16 +282,17 @@ final class ShadowPass {
      * @return number of region commands written (0 = nothing to draw)
      */
     int prepare(RegionManager rm, Viewport shadowViewport, ChunkRenderMatrices crm, double px, double py, double pz, MainSceneRefs refs) {
-        return prepare(rm, shadowViewport, crm, px, py, pz, refs, 0);
+        return prepare(rm, shadowViewport, crm, px, py, pz, null, refs, 0);
     }
 
     /**
      * @param occlusionVisibility GPU address of ShadowOcclusion's private shadow visibility buffer, or 0. Only used
      *        while shadow_occlusion_cull is on: it then replaces the (unused in shadow mode) main section visibility
      *        pointer at scene offset 144. The flags never carry bit4 after a build; see {@link #setOcclusionValid}.
+     * @param lightReach the light-reach cull state while shadow_light_reach_cull is on, else null
      */
-    int prepare(RegionManager rm, Viewport shadowViewport, ChunkRenderMatrices crm, double px, double py, double pz, MainSceneRefs refs,
-                long occlusionVisibility) {
+    int prepare(RegionManager rm, Viewport shadowViewport, ChunkRenderMatrices crm, double px, double py, double pz,
+                ShadowLightReach lightReach, MainSceneRefs refs, long occlusionVisibility) {
         if (this.deleted) return 0;
 
         NvidiumConfig cfg = Nvidium.config;
@@ -289,7 +303,10 @@ final class ShadowPass {
 
         //Shadow occlusion visibility buffer for scene offset 144 (0 = occlusion not requested / not available)
         long occVis = (cfgFlags & FLAG_SHADOW_OCCLUSION_VALID) != 0 ? occlusionVisibility : 0;
-        if (cacheHit(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis)) {
+        if ((cfgFlags & FLAG_LIGHT_REACH_VALID) == 0) {
+            lightReach = null;
+        }
+        if (cacheHit(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, lightReach)) {
             this.statCacheHits++;
             return this.cachedCount;
         }
@@ -320,11 +337,11 @@ final class ShadowPass {
             this.statRegionsTested = this.statRegionsDrawn = this.statCulledFrustum = this.statCulledCap = this.statCulledXY = 0;
             this.gpuFlags = 0;
             this.builtOccVis = 0;
-            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, 0);
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, 0, lightReach);
             return 0;
         }
 
-        int flags = cfgFlags & ~(FLAG_IRIS_CULL | FLAG_SHADOW_OCCLUSION_VALID);
+        int flags = cfgFlags & ~(FLAG_IRIS_CULL | FLAG_SHADOW_OCCLUSION_VALID | FLAG_LIGHT_REACH_VALID);
         if (guard != null) {
             flags &= ~VOXEL_GUARDED_FLAGS;
         }
@@ -336,8 +353,30 @@ final class ShadowPass {
                 flags |= FLAG_IRIS_REVERSED;
             }
         }
-        this.statFlags = flags;
         float capBlocks = cap > 0 ? cap * 16.0f : Float.POSITIVE_INFINITY;
+        computeLightDir(crm);
+
+        // ---- opt-in light-reach cull (bit7): only while its result is valid for this camera / light ----
+        long reachGrid = 0;
+        int[] reachHeader = null;
+        if (lightReach != null) {
+            String block = lightReachBlocker(guard, kind, flags, crm);
+            if (block == null) {
+                double half = reachDomainHalf(shadowViewport, kind, flags, px, py, pz, capBlocks);
+                int[] ys = worldSectionRows();
+                if (ys == null) {
+                    block = "no world";
+                } else if (lightReach.update(px, py, pz, this.lightDir, half, ys[0], ys[1])) {
+                    flags |= FLAG_LIGHT_REACH_VALID;
+                    reachGrid = lightReach.gridAddress();
+                    reachHeader = lightReach.gridHeader();
+                }
+            }
+            if (block != null) {
+                lightReach.blocked(block);
+            }
+        }
+        this.statFlags = flags;
 
         this.mvp.set(crm.projection()).mul(crm.modelView());
 
@@ -400,7 +439,7 @@ final class ShadowPass {
         if (count == 0) {
             this.gpuFlags = 0;
             this.builtOccVis = 0;
-            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, 0);
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, 0, lightReach);
             return 0;
         }
 
@@ -436,7 +475,8 @@ final class ShadowPass {
             addr += 8;
             MemoryUtil.memPutLong(addr, refs.sectionData());
             addr += 8;
-            MemoryUtil.memPutLong(addr, refs.regionVisibility());
+            //136: main region visibility (no Iris task/mesh shader reads it), or with flag bit7 the light-reach byte grid
+            MemoryUtil.memPutLong(addr, reachGrid != 0 ? reachGrid : refs.regionVisibility());
             addr += 8;
             //144: main section visibility (unused by every shadow-mode task path), or with occlusion requested the
             // private shadow visibility buffer (read by nvd_shadowOccluded only while flag bit4 is set)
@@ -463,17 +503,18 @@ final class ShadowPass {
             MemoryUtil.memPutByte(addr, (byte) refs.lastFrameId());
         }
 
-        writeCullBlock(shadowViewport, crm, px, py, pz, flags, slack, capBlocks);
+        writeCullBlock(shadowViewport, crm, px, py, pz, flags, slack, capBlocks, reachHeader);
 
         nglNamedBufferSubData(this.commandBuffer, 0, count * 8L, this.commandScratch);
         nglNamedBufferSubData(this.sceneBuffer, 0, this.regionListOffset + count * 2L, this.sceneScratch);
         this.gpuFlags = flags;
         this.builtOccVis = occVis;
-        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, count);
+        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, count, lightReach);
         return count;
     }
 
-    private void writeCullBlock(Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz, int flags, float slack, float capBlocks) {
+    private void writeCullBlock(Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz, int flags, float slack, float capBlocks,
+                                int[] reachHeader) {
         long cb = this.sceneScratch + this.cullOffset;
         MemoryUtil.memSet(cb, 0, CULL_BLOCK_SIZE);
 
@@ -509,9 +550,29 @@ final class ShadowPass {
             }
         }
 
-        //Light direction (terrain -> light, world axes): the shadow camera's +Z axis, i.e. exactly the direction the
-        // shadow map is rendered along (Iris ShadowMatrices: the ortho camera sits at the light looking down -Z).
-        // Fallback: Iris's own shadowLightVectorFromOrigin (CelestialUniforms.getShadowLightPositionInWorldSpace).
+        Vector3f l = this.lightDir;//computeLightDir ran earlier in this build
+        MemoryUtil.memPutFloat(cb, boxHalf);
+        MemoryUtil.memPutInt(cb + 4, planeCount);
+        MemoryUtil.memPutInt(cb + 8, flags);
+        MemoryUtil.memPutFloat(cb + 12, slack);
+        MemoryUtil.memPutFloat(cb + 16, l.x);
+        MemoryUtil.memPutFloat(cb + 20, l.y);
+        MemoryUtil.memPutFloat(cb + 24, l.z);
+        MemoryUtil.memPutFloat(cb + 28, capBlocks);
+        MemoryUtil.memPutFloat(cb + CULL_H2_OFFSET, keepHalf);//h2.yzw stay 0 (reserved)
+        if ((flags & FLAG_LIGHT_REACH_VALID) != 0 && reachHeader != null) {
+            for (int i = 0; i < 4; i++) {
+                MemoryUtil.memPutInt(cb + CULL_H3_OFFSET + i * 4L, reachHeader[i]);
+            }
+        }
+    }
+
+    /**
+     * Light direction (terrain -> light, world axes, unit) into {@link #lightDir}: the shadow camera's +Z axis, i.e.
+     * exactly the direction the shadow map is rendered along (Iris ShadowMatrices: the ortho camera sits at the light
+     * looking down -Z). Fallback: Iris's own shadowLightVectorFromOrigin (CelestialUniforms.getShadowLightPositionInWorldSpace).
+     */
+    private void computeLightDir(ChunkRenderMatrices crm) {
         Vector3f l = crm.modelView().positiveZ(this.lightDir);
         float len = l.length();
         if (!(len > 1e-6f) || !Float.isFinite(len)) {
@@ -524,16 +585,48 @@ final class ShadowPass {
             if (!(len > 1e-6f)) { l.set(0, 1, 0); len = 1; }
         }
         l.div(len);
+    }
 
-        MemoryUtil.memPutFloat(cb, boxHalf);
-        MemoryUtil.memPutInt(cb + 4, planeCount);
-        MemoryUtil.memPutInt(cb + 8, flags);
-        MemoryUtil.memPutFloat(cb + 12, slack);
-        MemoryUtil.memPutFloat(cb + 16, l.x);
-        MemoryUtil.memPutFloat(cb + 20, l.y);
-        MemoryUtil.memPutFloat(cb + 24, l.z);
-        MemoryUtil.memPutFloat(cb + 28, capBlocks);
-        MemoryUtil.memPutFloat(cb + CULL_H2_OFFSET, keepHalf);//h2.yzw stay 0 (reserved)
+    /**
+     * Why the light-reach cull cannot run for this build, null if it may. Its correctness needs every section inside
+     * the domain that Iris draws to be drawn by us (known Iris frustum kinds only), the light-facing faces to be drawn
+     * (light-face cull stores back faces, which culled sections would provide), parallel light rays (orthographic
+     * shadow projection), and no pack that writes images/voxels from the shadow pass (voxelization guard).
+     */
+    private static String lightReachBlocker(String guard, int kind, int flags, ChunkRenderMatrices crm) {
+        if (guard != null) return "voxelization guard";
+        if (kind != IrisShadowCullData.KIND_ADVANCED && kind != IrisShadowCullData.KIND_BOX && kind != IrisShadowCullData.KIND_NONE) {
+            return "Iris shadow frustum " + IrisShadowCullData.kindName(kind);
+        }
+        if ((flags & FLAG_LIGHT_FACE_CULL) != 0) return "light-face cull is on";
+        Matrix4fc p = crm.projection();
+        if (p.m03() != 0.0f || p.m13() != 0.0f || p.m23() != 0.0f || p.m33() != 1.0f) return "perspective shadow projection";
+        return null;
+    }
+
+    /**
+     * Half size (blocks) of the camera-centred cube inside which every section is drawn this frame: Iris's box (centred
+     * on the viewport camera, so shrunk by its offset from ours; +inf for NonCulling) and the distance cap when on.
+     */
+    private double reachDomainHalf(Viewport vp, int kind, int flags, double px, double py, double pz, float capBlocks) {
+        double half = Double.POSITIVE_INFINITY;
+        if (kind == IrisShadowCullData.KIND_ADVANCED || kind == IrisShadowCullData.KIND_BOX) {
+            var t = vp.getTransform();
+            double off = Math.max(Math.abs(px - t.x), Math.max(Math.abs(py - t.y), Math.abs(pz - t.z)));
+            float b = this.cullData.boxHalf;
+            half = Float.isNaN(b) ? 0.0 : (Float.isFinite(b) ? b - off : Double.POSITIVE_INFINITY);//NaN: nothing culled
+        }
+        if ((flags & FLAG_DISTANCE_CAP) != 0) {
+            half = Math.min(half, capBlocks);
+        }
+        return half;
+    }
+
+    /** {bottom section row, top section row (inclusive)} of the client world, null if none. */
+    private static int[] worldSectionRows() {
+        var world = net.minecraft.client.MinecraftClient.getInstance().world;
+        if (world == null) return null;
+        return new int[]{world.getBottomSectionCoord(), world.getTopSectionCoord() - 1};
     }
 
     /**
@@ -731,7 +824,8 @@ final class ShadowPass {
                 + ((this.statFlags & FLAG_XY_CLIP) != 0 ? " +xy" : "")
                 + ((this.statFlags & FLAG_DISTANCE_CAP) != 0 ? " +cap" : "")
                 + ((this.statFlags & FLAG_LIGHT_FACE_CULL) != 0 ? " +face" : "")
-                + ((this.gpuFlags & FLAG_SHADOW_OCCLUSION_VALID) != 0 ? " +occlusion" : ""));
+                + ((this.gpuFlags & FLAG_SHADOW_OCCLUSION_VALID) != 0 ? " +occlusion" : "")
+                + ((this.statFlags & FLAG_LIGHT_REACH_VALID) != 0 ? " +reach" : ""));
         info.add("LJ shadow regions: " + this.statRegionsDrawn + "/" + this.statRegionsTested
                 + " (frustum -" + this.statCulledFrustum + ", cap -" + this.statCulledCap + ", xy -" + this.statCulledXY
                 + ") builds " + this.statBuilds + " reuse " + this.statCacheHits);
