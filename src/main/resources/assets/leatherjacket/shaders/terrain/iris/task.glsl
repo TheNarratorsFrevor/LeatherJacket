@@ -88,35 +88,42 @@ void populateTasksCulled(ivec3 relChunkPos, uvec4 ranges) {
 
     uint fr = (ranges.w>>16)&0xFFFF;
 
-    if (relChunkPos.x <= 0) {
-        putBinData(idx, lastIndex, fr, fr + (ranges.x&0xFFFF));
+    //Upstream e6e438f (mirrors terrain/task_common.glsl): empty facing bins are not emitted
+    uint delta = ranges.x&0xFFFF;
+    if (relChunkPos.x <= 0 && delta > 0) {
+        putBinData(idx, lastIndex, fr, fr + delta);
     }
-    fr += ranges.x&0xFFFF;
+    fr += delta;
 
-    if (relChunkPos.y <= 0) {
-        putBinData(idx, lastIndex, fr, fr + ((ranges.x>>16)&0xFFFF));
+    delta = (ranges.x>>16)&0xFFFF;
+    if (relChunkPos.y <= 0 && delta > 0) {
+        putBinData(idx, lastIndex, fr, fr + delta);
     }
-    fr += (ranges.x>>16)&0xFFFF;
+    fr += delta;
 
-    if (relChunkPos.z <= 0) {
-        putBinData(idx, lastIndex, fr, fr + (ranges.y&0xFFFF));
+    delta = ranges.y&0xFFFF;
+    if (relChunkPos.z <= 0 && delta > 0) {
+        putBinData(idx, lastIndex, fr, fr + delta);
     }
-    fr += ranges.y&0xFFFF;
+    fr += delta;
 
-    if (relChunkPos.x >= 0) {
-        putBinData(idx, lastIndex, fr, fr + ((ranges.y>>16)&0xFFFF));
+    delta = (ranges.y>>16)&0xFFFF;
+    if (relChunkPos.x >= 0 && delta > 0) {
+        putBinData(idx, lastIndex, fr, fr + delta);
     }
-    fr += (ranges.y>>16)&0xFFFF;
+    fr += delta;
 
-    if (relChunkPos.y >= 0) {
-        putBinData(idx, lastIndex, fr, fr + (ranges.z&0xFFFF));
+    delta = ranges.z&0xFFFF;
+    if (relChunkPos.y >= 0 && delta > 0) {
+        putBinData(idx, lastIndex, fr, fr + delta);
     }
-    fr += ranges.z&0xFFFF;
+    fr += delta;
 
-    if (relChunkPos.z >= 0) {
-        putBinData(idx, lastIndex, fr, fr + ((ranges.z>>16)&0xFFFF));
+    delta = (ranges.z>>16)&0xFFFF;
+    if (relChunkPos.z >= 0 && delta > 0) {
+        putBinData(idx, lastIndex, fr, fr + delta);
     }
-    fr += (ranges.z>>16)&0xFFFF;
+    fr += delta;
 
     putBinData(idx, lastIndex, fr, fr + (ranges.w&0xFFFF));
 
@@ -314,10 +321,12 @@ void main() {
     }
     #endif
 
+    //Sodium's "block face culling" option off (scene flags bit1, port-plan I6): every facing bin is drawn
+    ivec3 cullPos = nvd_useBlockFaceCulling() ? chunk : ivec3(0);
     if (qfilter == NVD_FILTER_ALL) {
-        populateTasksCulled(chunk, ranges);
+        populateTasksCulled(cullPos, ranges);
     } else {
-        nvd_populateTasksFiltered(chunk, ranges, nvd_loadSolidCounts(header, ranges), qfilter, true, 0u);
+        nvd_populateTasksFiltered(cullPos, ranges, nvd_loadSolidCounts(header, ranges), qfilter, true, 0u);
     }
 
     #ifdef STATISTICS_QUADS

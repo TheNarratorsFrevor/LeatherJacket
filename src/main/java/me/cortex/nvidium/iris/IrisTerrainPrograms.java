@@ -180,6 +180,8 @@ public class IrisTerrainPrograms {
                     status = "off (no terrain solid vertex shader)";
                 } else if (opt(stp.getTerrainSolidGeometryShaderSource()) != null) {
                     status = "off (the solid program has a geometry shader)";
+                } else if (solidHasTessellation()) {
+                    status = "off (the solid program has tessellation shaders)";
                 } else if (stp.getTerrainSolidFramebuffer() == null) {
                     status = "off (no terrain solid framebuffer)";
                 } else {
@@ -251,6 +253,8 @@ public class IrisTerrainPrograms {
                 status = "off (no terrain solid vertex shader)";
             } else if (opt(stp.getTerrainSolidGeometryShaderSource()) != null) {
                 status = "off (the solid program has a geometry shader)";
+            } else if (solidHasTessellation()) {
+                status = "off (the solid program has tessellation shaders)";
             } else if (stp.getTerrainSolidFramebuffer() == null) {
                 status = "off (no terrain solid framebuffer)";
             } else {
@@ -363,8 +367,8 @@ public class IrisTerrainPrograms {
      * Voxelization guard (plan2 §1.3): null if nothing indicates that the pack's shadow pass writes anything besides the
      * shadow map, else a short human-readable reason. Fires on any of
      * <ul>
-     *   <li>Iris's own {@code ShadowRenderer.packHasVoxelization} (1.6.11: the pack has a shadow geometry shader; later
-     *       versions also image use), read by reflection, optional;</li>
+     *   <li>Iris's own {@code ShadowRenderer.packHasVoxelization} (the pack has a shadow geometry shader, or (1.7.x) uses
+     *       images in the shadow pass), read by reflection, optional;</li>
      *   <li>{@code shadow.culling=reversed} in the pack's shaders.properties ({@code ShadowRenderer.packCullingState},
      *       reflection; at run time ShadowPass also treats the Iris reversed frustum class itself as voxelizing);</li>
      *   <li>an image store / image atomic / atomic counter / SSBO in the shadow vertex, geometry, cutout fragment or
@@ -580,9 +584,18 @@ public class IrisTerrainPrograms {
         return o == null ? null : o.orElse(null);
     }
 
+    private static boolean hasTessellation(Optional<String> control, Optional<String> eval) {
+        return opt(control) != null || opt(eval) != null;
+    }
+
+    /** The terrain solid program has a tessellation stage (the split / prepass partners can't be built from it). */
+    private boolean solidHasTessellation() {
+        return hasTessellation(stp.getTerrainSolidTessControlShaderSource(), stp.getTerrainSolidTessEvalShaderSource());
+    }
+
     private static IrisTerrainPrograms build(SodiumTerrainPipeline stp) {
         // When Nvidium renders, Iris's IrisChunkProgramOverrides never runs, so the patched sources don't exist yet.
-        // The ChunkVertexType argument is unused by Iris 1.6.11.
+        // The ChunkVertexType argument is unused by Iris (1.6.11 and 1.7.6).
         stp.patchShaders(null);
 
         // ---- framebuffer checks (occlusion culling needs the depth attachment) ----
@@ -600,6 +613,16 @@ public class IrisTerrainPrograms {
         }
         if (shadow && opt(stp.getShadowGeometryShaderSource()) != null) {
             throw new UnsupportedPackException("shaderpack uses a geometry shader in the shadow pass");
+        }
+        // ---- tessellation checks (Iris 1.7+; the mesh stage replaces the vertex stage, nothing can feed tessellation) ----
+        if (hasTessellation(stp.getTerrainCutoutTessControlShaderSource(), stp.getTerrainCutoutTessEvalShaderSource())) {
+            throw new UnsupportedPackException("shaderpack uses tessellation shaders for terrain (gbuffers_terrain / cutout)");
+        }
+        if (hasTessellation(stp.getTranslucentTessControlShaderSource(), stp.getTranslucentTessEvalShaderSource())) {
+            throw new UnsupportedPackException("shaderpack uses tessellation shaders for translucent terrain (gbuffers_water)");
+        }
+        if (shadow && hasTessellation(stp.getShadowTessControlShaderSource(), stp.getShadowTessEvalShaderSource())) {
+            throw new UnsupportedPackException("shaderpack uses tessellation shaders in the shadow pass");
         }
 
         List<IrisTerrainProgram> built = new ArrayList<>(4);

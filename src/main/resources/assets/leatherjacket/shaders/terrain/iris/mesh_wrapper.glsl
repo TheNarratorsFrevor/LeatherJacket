@@ -16,20 +16,23 @@
 //  NVD_QUADS_PER_MESHLET  (required, 8 or 4; must equal the value the task shader was built with)
 //  NVD_TRANSLUCENT        translucent payload (terrain/iris/translucent_task.glsl), else opaque payload
 //  NVD_SEPARATE_AO        Iris pack directive separateAo=true (vertex byte 6 holds AO instead of the
-//                         low light nibbles); must match IrisMode.separateAo of the loaded geometry
+//                         low light nibbles, light is 4 bit per channel); must match IrisMode.separateAo of the
+//                         loaded geometry
 //  NVD_SHADOW             accepted, currently unused in the mesh stage
 //  NVD_INVARIANT_POSITION depth prepass pair only (Kind.DEPTH_PREPASS / SOLID_INVARIANT): gl_Position is invariant,
 //                         so the depth-only and the colour program produce identical depth for the same vertex
 //  NVD_PRECISE_POSITION   with NVD_INVARIANT_POSITION: iris_vs_Position is also re-qualified precise (no FMA
 //                         contraction differences between the two compiles)
 //
-// Vertex record (A -> B contract, 16 B per vertex, 4 vertices per quad):
-//  V.x  = x u16 | y u16<<16            V.y 0-15 = z u16
+// Vertex record (A -> B contract, 16 B per vertex, 4 vertices per quad; repacked from Iris 1.7 XHFP by XhfpRepacker):
+//  V.x  = x u16 | y u16<<16            V.y 0-15 = z u16          (u16 = (8 + pos) * 2048, rounded from Iris's 20 bit)
 //  V.y 16-23 = !separateAo: (blockLight8&15) | (skyLight8&15)<<4 ; separateAo: AO byte
 //  V.y 24-31 = byte k of the per-quad word Q (k = vertex index in quad)
-//  V.z 0-23 = RGB, 24-27 = blockLight8>>4, 28-31 = skyLight8>>4
-//  V.w  = u u16 | v u16<<16
-//  Q: 0-15 blockId (i16), 16-17 renderType+1, 18 mip, 19 cutout, 20-23/24-27/28-31 block-local x/y/z
+//  V.z 0-23 = RGB, 24-27 = block light hi nibble, 28-31 = sky light hi nibble
+//             (separateAo: 4 bit code n, light = n == 0 ? 8 : n << 4)
+//  V.w  = raw XHFP u u16 | v u16<<16   (15 bit coordinate in 1/32768 units | bias sign bit 15, Sodium 0.5.11+ encoding)
+//  Q: 0-15 blockId (i16), 16-17 renderType+1, 18-21 lightValue (block emission, at_midBlock.w),
+//     22-23/24-25/26-27 dx/dy/dz: section-local block = anchor(vertex 0 position) - d, anchor(p) = ceil(p + 1.5) - 1
 // ============================================================================================
 
 #ifndef NVD_QUADS_PER_MESHLET
@@ -156,9 +159,29 @@ vec3 nvd_decodePosition(uvec4 nvd_v) {
     return vec3(nvd_p) * (32.0 / 65536.0) - 8.0;
 }
 
-// Raw u16 texture coordinates.
+// Raw u16 texture coordinates (Iris 1.7 XHFP / Sodium 0.5.11+: 15 bit coordinate | bias sign << 15).
 uvec2 nvd_decodeRawUV(uvec4 nvd_v) {
     return uvec2(nvd_v.w & 0xFFFFu, nvd_v.w >> 16);
+}
+
+// Iris's _get_texcoord(): the stored (shrunk) coordinate.
+vec2 nvd_texCoord(uvec2 nvd_raw) {
+    return vec2(nvd_raw & 0x7FFFu) * (1.0 / 32768.0);
+}
+
+// Iris's _get_texcoord_bias(): +1 where the encoder shrank the coordinate down (sign bit set), else -1.
+vec2 nvd_texCoordBias(uvec2 nvd_raw) {
+    return mix(vec2(-1.0), vec2(1.0), bvec2(nvd_raw >> 15u));
+}
+
+// round(uv * 32768) of the unquantized coordinate, i.e. the stored value with the encoder's one-step shrink undone.
+ivec2 nvd_texCoordUnits(uvec2 nvd_raw) {
+    return ivec2(nvd_raw & 0x7FFFu) + ivec2(nvd_texCoordBias(nvd_raw));
+}
+
+// Light value of a separateAo record nibble (XhfpRepacker.decodeLight4).
+int nvd_light4(uint nvd_n) {
+    return nvd_n == 0u ? 8 : int(nvd_n << 4);
 }
 
 // What a GL_BYTE normalized attribute delivers for a value Iris packed with NormI8.pack():
@@ -295,7 +318,8 @@ void main() {
     uint nvd_Q = (nvd_v0.y >> 24) | ((nvd_v1.y >> 24) << 8) | ((nvd_v2.y >> 24) << 16) | ((nvd_v3.y >> 24) << 24);
     int nvd_blockId = int(nvd_Q << 16) >> 16;            // i16, 0xFFFF -> -1
     int nvd_renderType = int((nvd_Q >> 16) & 3u) - 1;    // -1 block, 0 light voxel, 1 fluid
-    uvec3 nvd_local = uvec3(nvd_Q >> 20, nvd_Q >> 24, nvd_Q >> 28) & 15u;
+    int nvd_lightValue = int((nvd_Q >> 18) & 15u);
+    uvec3 nvd_localDelta = uvec3(nvd_Q >> 22, nvd_Q >> 24, nvd_Q >> 26) & 3u;
 
     // ---- positions (section relative, the space Iris computes normals/tangents/midBlock in)
     vec3 nvd_p0 = nvd_decodePosition(nvd_v0);
@@ -303,33 +327,42 @@ void main() {
     vec3 nvd_p2 = nvd_decodePosition(nvd_v2);
     vec3 nvd_p3 = nvd_decodePosition(nvd_v3);
     vec3 nvd_ps = nvd_decodePosition(nvd_vs);
+    // Section-local block of this quad (XhfpRepacker.decodeLocal): exact, every term is a multiple of 1/2048
+    ivec3 nvd_local = ivec3(ceil(nvd_p0 + 1.5)) - 1 - ivec3(nvd_localDelta);
 
     // ---- texture coordinates
     uvec2 nvd_r0 = nvd_decodeRawUV(nvd_v0);
     uvec2 nvd_r1 = nvd_decodeRawUV(nvd_v1);
     uvec2 nvd_r2 = nvd_decodeRawUV(nvd_v2);
     uvec2 nvd_r3 = nvd_decodeRawUV(nvd_v3);
-    const float nvd_texScale = 1.0 / 65536.0;
+    ivec2 nvd_t0 = nvd_texCoordUnits(nvd_r0);
+    ivec2 nvd_t1 = nvd_texCoordUnits(nvd_r1);
+    ivec2 nvd_t2 = nvd_texCoordUnits(nvd_r2);
+    ivec2 nvd_t3 = nvd_texCoordUnits(nvd_r3);
+    const float nvd_texScale = 1.0 / 32768.0;
 
     // ---- per-quad derived attributes (identical on all 4 corners, as in XHFPTerrainVertex)
     vec3 nvd_normal = nvd_faceNormal(nvd_p0, nvd_p1, nvd_p2, nvd_p3);
+    // Iris derives the tangent from the unquantized uvs: use round(uv * 32768) / 32768
     vec4 nvd_tan = nvd_tangent(nvd_normal, nvd_p0, nvd_p1, nvd_p2,
-                               vec2(nvd_r0) * nvd_texScale, vec2(nvd_r1) * nvd_texScale, vec2(nvd_r2) * nvd_texScale);
-    // mc_midTexCoord: XHFP stores the quad-average uv as u16 (UNSIGNED_SHORT, not normalized), so GL
-    // delivers the raw 0..65535 value; Iris's injected iris_MidTex multiplies by 1/65536.
-    uvec2 nvd_midTexRaw = (nvd_r0 + nvd_r1 + nvd_r2 + nvd_r3) >> 2;
+                               vec2(nvd_t0) * nvd_texScale, vec2(nvd_t1) * nvd_texScale, vec2(nvd_t2) * nvd_texScale);
+    // mc_midTexCoord: Iris 1.7 XHFP stores round(quad-average uv * 32768) as u16 (UNSIGNED_SHORT, not normalized), so
+    // GL delivers the raw value; Iris's injected iris_MidTex multiplies by 1/32768. Rebuilt as the rounded average.
+    ivec2 nvd_midTexRaw = (nvd_t0 + nvd_t1 + nvd_t2 + nvd_t3 + 2) >> 2;
 
     // ---- this vertex
     nvd_in_pos = nvd_ps + nvd_sectionOrigin() + nvd_scene.nvd_subchunkOffset.xyz;
-    nvd_in_uv = vec2(nvd_decodeRawUV(nvd_vs)) * nvd_texScale;
+    uvec2 nvd_rs = nvd_decodeRawUV(nvd_vs);
+    nvd_in_uv = nvd_texCoord(nvd_rs);
+    nvd_in_uvBias = nvd_texCoordBias(nvd_rs);
 
     uint nvd_byte6 = (nvd_vs.y >> 16) & 0xFFu;
     uvec3 nvd_rgb = (uvec3(nvd_vs.z) >> uvec3(0u, 8u, 16u)) & 0xFFu;
     uint nvd_bl4 = (nvd_vs.z >> 24) & 15u;
     uint nvd_sl4 = (nvd_vs.z >> 28) & 15u;
 #ifdef NVD_SEPARATE_AO
-    // Light low nibbles are not stored in this mode (byte 6 is the AO byte).
-    nvd_in_light = ivec2(int(nvd_bl4 << 4), int(nvd_sl4 << 4));
+    // Light low nibbles are not stored in this mode (byte 6 is the AO byte): 4 bit codes, 0 = Iris's clamped dark 8.
+    nvd_in_light = ivec2(nvd_light4(nvd_bl4), nvd_light4(nvd_sl4));
     nvd_in_color = vec4(vec3(nvd_rgb) * (1.0 / 255.0), float(nvd_byte6) * (1.0 / 255.0));
 #else
     nvd_in_light = ivec2(int((nvd_bl4 << 4) | (nvd_byte6 & 15u)), int((nvd_sl4 << 4) | (nvd_byte6 >> 4)));
@@ -340,11 +373,11 @@ void main() {
     nvd_attr_at_tangent = vec4(nvd_snorm8(nvd_tan.xyz), nvd_snorm8(nvd_tan.w));
     nvd_attr_mc_midTexCoord = vec4(vec2(nvd_midTexRaw), 0.0, 1.0);
     nvd_attr_mc_Entity = vec4(float(nvd_blockId), float(nvd_renderType), 0.0, 1.0);
-    // ignoreMidBlock is only set for voxelized light blocks (renderType 0): the bytes are 0 there.
-    // 3-component attribute: GL supplies w = 1.
+    // ignoreMidBlock is only set for voxelized light blocks (renderType 0): the xyz bytes are 0 there.
+    // Iris 1.7: 4-component BYTE attribute, w = the block's light emission (BLOCK_EMISSION_ATTRIBUTE), for every quad.
     // World block = camera chunk * 16 + section origin (relative to the camera chunk) + section-local block.
-    ivec3 nvd_worldBlock = (nvd_scene.nvd_chunkPosition.xyz << 4) + ivec3(nvd_sectionOrigin()) + ivec3(nvd_local);
-    nvd_attr_at_midBlock = vec4(nvd_renderType == 0 ? vec3(0.0) : nvd_midBlock(nvd_worldBlock, nvd_ps), 1.0);
+    ivec3 nvd_worldBlock = (nvd_scene.nvd_chunkPosition.xyz << 4) + ivec3(nvd_sectionOrigin()) + nvd_local;
+    nvd_attr_at_midBlock = vec4(nvd_renderType == 0 ? vec3(0.0) : nvd_midBlock(nvd_worldBlock, nvd_ps), float(nvd_lightValue));
 
     // gl_VertexID % 4 == corner, like Sodium's non-indexed quads
     iris_VertexID = int(nvd_vbase + nvd_corner);

@@ -23,7 +23,7 @@ struct nvd_Region {
 
 layout(std140, binding = 0) uniform NvdTaskScene {
     mat4 MVP;                                          //   0
-    ivec4 chunkPosition;                               //  64 (.w = flags, see occlusion/scene.glsl; unused here)
+    ivec4 chunkPosition;                               //  64 (.w = flags, see occlusion/scene.glsl / nvd_useBlockFaceCulling)
     vec4 subchunkOffset;                               //  80
     vec4 fogColour;                                    //  96
 
@@ -48,3 +48,9 @@ layout(std140, binding = 0) uniform NvdTaskScene {
     uint16_t regionCount;                              // 204
     uint8_t frameId;                                   // 206
 } nvd_tscene;
+
+//Sodium's "block face culling" option (main scene flags bit1 set = option off; see occlusion/scene.glsl useBlockFaceCulling).
+// The shadow scene writes w = 0, so this is always true there (the shadow path never face-culls by camera anyway).
+bool nvd_useBlockFaceCulling() {
+    return (nvd_tscene.chunkPosition.w & 2) == 0;
+}

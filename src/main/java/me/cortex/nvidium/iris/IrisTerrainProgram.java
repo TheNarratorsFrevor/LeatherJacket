@@ -97,6 +97,8 @@ public class IrisTerrainProgram {
     private final int locModelViewProjection;
     private final int locFogColor, locFogStart, locFogEnd;
     private final int locTaskMode;
+    /** Iris 1.7 {@code uniform vec2 u_TexCoordShrink} (see {@link #texCoordShrink()}), -1 when the program does not use it. */
+    private final int locTexCoordShrink;
 
     private boolean deleted = false;
     private boolean warnedNoTaskMode = false;
@@ -181,6 +183,7 @@ public class IrisTerrainProgram {
         this.locFogStart = GL20C.glGetUniformLocation(program, "iris_FogStart");
         this.locFogEnd = GL20C.glGetUniformLocation(program, "iris_FogEnd");
         this.locTaskMode = GL20C.glGetUniformLocation(program, "nvd_taskMode");
+        this.locTexCoordShrink = GL20C.glGetUniformLocation(program, "u_TexCoordShrink");
         if (locTaskMode < 0) {
             Nvidium.LOGGER.warn("[Nvidium/Iris] Program {} has no active 'nvd_taskMode' uniform; task mode switching is a no-op", kind.id);
             warnedNoTaskMode = true;
@@ -238,6 +241,7 @@ public class IrisTerrainProgram {
         if (locFogEnd >= 0) {
             GL41C.glProgramUniform1f(program, locFogEnd, RenderSystem.getShaderFogEnd());
         }
+        uploadTexCoordShrink();
 
         uniforms.update();
         samplers.update();
@@ -334,6 +338,7 @@ public class IrisTerrainProgram {
         if (locFogEnd >= 0) {
             GL41C.glProgramUniform1f(program, locFogEnd, RenderSystem.getShaderFogEnd());
         }
+        uploadTexCoordShrink();
         if (matrices != null) {
             setProjectionMatrix(matrices.projection());
             setModelViewMatrix(matrices.modelView());
@@ -365,6 +370,7 @@ public class IrisTerrainProgram {
                 o.apply();
             }
         }
+        uploadTexCoordShrink();
         uniforms.update();
         samplers.update();
         images.update();
@@ -394,6 +400,41 @@ public class IrisTerrainProgram {
         if (splitSolid != null) {
             Nvidium.LOGGER.warn("[Nvidium/Iris] Disabling the solid/cutout split for {}: {}", kind.id, reason, cause);
             splitSolid = null;// the program itself is still owned (and deleted) by IrisTerrainPrograms
+        }
+    }
+
+    private void uploadTexCoordShrink() {
+        if (locTexCoordShrink >= 0) {
+            float[] v = texCoordShrink();
+            GL41C.glProgramUniform2f(program, locTexCoordShrink, v[0], v[1]);
+        }
+    }
+
+    private static boolean warnedShrink = false;
+
+    /**
+     * Iris 1.7 IrisChunkShaderInterface.setupState (same formula as Sodium 0.5.13's ChunkShaderInterface): XHFP texture
+     * coordinates are stored shrunk towards the sprite centre by one 1/32768 step, and the patched vertex shader undoes
+     * it with {@code _vert_tex_diffuse_coord_bias * u_TexCoordShrink}, minus the smallest step the sampler can resolve
+     * (block atlas size and the device's sub-texel precision). Falls back to 1/32768 per axis (logged once) if the atlas
+     * or the precision can't be read. Never throws.
+     */
+    static float[] texCoordShrink() {
+        double subTexelOffset = 1.0 / me.cortex.nvidium.sodiumCompat.XhfpRepacker.TEXTURE_MAX_VALUE;
+        try {
+            var atlas = MinecraftClient.getInstance().getTextureManager().getTexture(net.minecraft.client.texture.SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE);
+            var acc = (net.irisshaders.iris.mixin.texture.TextureAtlasAccessor) atlas;
+            double subTexelPrecision = 1 << me.jellysquid.mods.sodium.client.gl.device.RenderDevice.INSTANCE.getSubTexelPrecisionBits();
+            return new float[]{
+                    (float) (subTexelOffset - ((1.0 / acc.callGetWidth()) / subTexelPrecision)),
+                    (float) (subTexelOffset - ((1.0 / acc.callGetHeight()) / subTexelPrecision))
+            };
+        } catch (Throwable t) {
+            if (!warnedShrink) {
+                warnedShrink = true;
+                Nvidium.LOGGER.warn("[LeatherJacket/Iris] Could not compute u_TexCoordShrink from the block atlas, using 1/32768: {}", t.toString());
+            }
+            return new float[]{(float) subTexelOffset, (float) subTexelOffset};
         }
     }
 

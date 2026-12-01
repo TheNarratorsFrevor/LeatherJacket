@@ -3,6 +3,7 @@ package me.cortex.nvidium.mixin.sodium;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import me.cortex.nvidium.Nvidium;
 import me.cortex.nvidium.NvidiumWorldRenderer;
+import me.cortex.nvidium.iris.IrisCompat;
 import me.cortex.nvidium.sodiumCompat.INvidiumWorldRendererGetter;
 import me.cortex.nvidium.sodiumCompat.IrisCheck;
 import me.jellysquid.mods.sodium.client.render.SodiumWorldRenderer;
@@ -35,7 +36,10 @@ public abstract class MixinSodiumWorldRenderer implements INvidiumWorldRendererG
     private void injectTerrainSetup(Camera camera, Viewport viewport, int frame, boolean spectator, boolean updateChunksImmediately, CallbackInfo ci) {
         //Iris shadow pass: the async BFS is main-camera state, never feed it the shadow camera/viewport
         if (Nvidium.IS_ENABLED && Nvidium.config.async_bfs && !IrisCheck.isIrisShadowPass()) {
-            ((INvidiumWorldRendererGetter)renderSectionManager).getRenderer().update(camera, viewport, frame, spectator);
+            var renderer = ((INvidiumWorldRendererGetter)renderSectionManager).getRenderer();
+            if (renderer != null) {
+                renderer.update(camera, viewport, frame, spectator);
+            }
         }
     }
 
@@ -45,14 +49,30 @@ public abstract class MixinSodiumWorldRenderer implements INvidiumWorldRendererG
         // main-camera BFS block-entity set (Sodium's shadow render lists are empty since createTerrainRenderList is
         // cancelled with async_bfs). Result: some BE shadows from behind the camera are missing. Accepted for now.
         if (Nvidium.IS_ENABLED && Nvidium.config.async_bfs) {
+            var renderer = ((INvidiumWorldRendererGetter)renderSectionManager).getRenderer();
+            if (renderer == null) {
+                return;//no LJ renderer: let Sodium draw its own lists
+            }
             ci.cancel();
-            var sectionsWithEntities = ((INvidiumWorldRendererGetter)renderSectionManager).getRenderer().getSectionsWithEntities();
+            //Iris's shadow_map mixin filters this method's renderBlockEntity calls to light emitters when the pack's
+            // shadow directives ask for "lights only"; the cancel above bypasses that, so mirror it (port-plan B8)
+            boolean shadow = IrisCheck.isIrisShadowPass();
+            boolean lightsOnly = shadow && IrisCompat.shadowBlockEntitiesLightsOnly();
+            int drawn = 0;
+            var sectionsWithEntities = renderer.getSectionsWithEntities();
             for (var section : sectionsWithEntities) {
                 if (section.isDisposed() || section.getCulledBlockEntities() == null)
                     continue;
                 for (var entity : section.getCulledBlockEntities()) {
+                    if (lightsOnly && entity.getCachedState().getLuminance() <= 0) {
+                        continue;
+                    }
                     renderBlockEntity(matrices, bufferBuilders, blockBreakingProgressions, tickDelta, immediate, x, y, z, blockEntityRenderer, entity);
+                    drawn++;
                 }
+            }
+            if (shadow) {
+                IrisCompat.setShadowBlockEntityCount(drawn);
             }
         }
     }

@@ -65,6 +65,7 @@ public final class VertexToMeshPass {
     private static final String[] CONTRACT_DECLARATIONS = {
             "vec3 nvd_in_pos;",
             "vec2 nvd_in_uv;",
+            "vec2 nvd_in_uvBias;",
             "ivec2 nvd_in_light;",
             "vec4 nvd_in_color;",
             "vec4 nvd_attr_iris_Normal;",
@@ -88,12 +89,28 @@ public final class VertexToMeshPass {
             "gl_PrimitiveShadingRateEXT", "gl_SecondaryPositionNV", "gl_PositionPerViewNV", "gl_in", "gl_out",
     };
 
-    private static final String VERT_INIT_BODY =
-            "_vert_position = nvd_in_pos;\n" +
-            "_vert_tex_diffuse_coord = nvd_in_uv;\n" +
-            "_vert_tex_light_coord = nvd_in_light;\n" +
-            "_vert_color = nvd_in_color;\n" +
-            "_draw_id = 0u;";
+    /**
+     * Replacement body of Iris's {@code _vert_init()} (Iris 1.7.6 SodiumTransformer.injectVertInit): the wrapper decodes the
+     * Nvidium record into the nvd_in_* globals. {@code _vert_tex_diffuse_coord_bias} (Iris 1.7+, consumed by the
+     * gl_MultiTexCoord0 replacement together with {@code u_TexCoordShrink}) is only assigned when the shader declares it,
+     * and {@code _vert_tex_light_coord} is converted to whatever type the shader declares (vec2 in 1.7, ivec2 in 1.6).
+     */
+    private String vertInitBody() {
+        StringBuilder b = new StringBuilder();
+        b.append("_vert_position = nvd_in_pos;\n");
+        b.append("_vert_tex_diffuse_coord = nvd_in_uv;\n");
+        if (root.identifierIndex.has("_vert_tex_diffuse_coord_bias")) {
+            b.append("_vert_tex_diffuse_coord_bias = nvd_in_uvBias;\n");
+        }
+        b.append("_vert_tex_light_coord = ").append(lightCoordType).append("(nvd_in_light);\n");
+        b.append("_vert_color = nvd_in_color;\n");
+        b.append("_draw_id = 0u;");
+        return b.toString();
+    }
+
+    private static final Pattern LIGHT_COORD_DECL = Pattern.compile("\\b(i?vec2)\\s+_vert_tex_light_coord\\s*;");
+    /** Declared type of {@code _vert_tex_light_coord} in the input ("vec2" for Iris 1.7, "ivec2" for 1.6). */
+    private String lightCoordType = "vec2";
 
     private static final Pattern VERSION_LINE = Pattern.compile("(?m)^[ \\t]*#[ \\t]*version[^\\n]*\\n?");
 
@@ -149,6 +166,8 @@ public final class VertexToMeshPass {
     /** Runs the pass. Throws {@link UnsupportedPackException} for constructs it doesn't handle. */
     public void convert(String irisPatchedVertex) {
         this.usesPreciseOrInvariant = MatrixReassociation.usesPreciseOrInvariant(irisPatchedVertex);
+        Matcher lc = LIGHT_COORD_DECL.matcher(irisPatchedVertex);
+        this.lightCoordType = lc.find() ? lc.group(1) : "vec2";
         String printed = t.transform(irisPatchedVertex);
         printed = VERSION_LINE.matcher(printed).replaceFirst("");
         this.printedBody = printed;
@@ -502,7 +521,7 @@ public final class VertexToMeshPass {
     private void replaceVertInit() {
         CompoundStatement body = tree.getOneFunctionDefinitionBody("_vert_init");
         for (Statement s : new ArrayList<>(body.getStatements())) s.detachAndDelete();
-        body.getStatements().addAll(t.parseStatements(root, VERT_INIT_BODY.split("\n")));
+        body.getStatements().addAll(t.parseStatements(root, vertInitBody().split("\n")));
         // sanity: it must still be a function definition
         if (!(body.getParent() instanceof FunctionDefinition)) throw new UnsupportedPackException("_vert_init is not a function definition");
     }

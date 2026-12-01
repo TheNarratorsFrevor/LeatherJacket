@@ -499,19 +499,19 @@ public class RenderPipeline {
     private boolean lastNoFrustumCull;
 
     /**
-     * plan2 §1.5: the pack set {@code frustum.culling=false} (Iris then culls nothing on the CPU side, so the region
+     * plan2 §1.5 / port-plan I7: the pack set {@code frustum.culling=false} or (Iris 1.7+) {@code occlusion.culling=false} (Iris then culls nothing on the CPU side, so the region
      * frustum test already passes everything). Nvidium's region/section box raster is itself an implicit frustum and
      * occlusion test on uncurved boxes, so terrain a pack bends into view (world curvature) would vanish; with this set
      * the occlusion shaders mark every non-empty section of every listed region visible. Costs the occlusion cull's
      * savings, only for such packs. Only called in Iris mode.
      */
     private boolean irisNoFrustumCull() {
-        boolean v = me.cortex.nvidium.iris.IrisCompat.shouldDisableFrustumCulling();
+        boolean v = me.cortex.nvidium.iris.IrisCompat.shouldDisableTerrainGpuCulling();
         if (v != lastNoFrustumCull) {
             lastNoFrustumCull = v;
             Nvidium.LOGGER.info(v
-                    ? "[Nvidium/Iris] Shaderpack disables frustum culling (frustum.culling=false); occlusion culling of main terrain is off for it"
-                    : "[Nvidium/Iris] Shaderpack frustum culling back on; main terrain occlusion culling restored");
+                    ? "[Nvidium/Iris] Shaderpack disables frustum or occlusion culling (frustum.culling=false / occlusion.culling=false); GPU culling of main terrain is off for it"
+                    : "[Nvidium/Iris] Shaderpack frustum/occlusion culling back on; main terrain GPU culling restored");
         }
         return v;
     }

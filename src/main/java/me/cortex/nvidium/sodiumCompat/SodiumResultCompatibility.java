@@ -20,7 +20,8 @@ public class SodiumResultCompatibility {
     /**
      * Per-build format guard (port-plan I5): null if the chunk builder's vertex type is the one the current mode
      * consumes, else a reason. Vanilla path: exactly {@link LjCompactChunkVertex#INSTANCE}. Iris path: Iris's XHFP
-     * stride ({@link XhfpRepacker#SRC_STRIDE}); the Iris version/layout gate itself is enforced at init by IrisCompat.
+     * stride ({@link XhfpRepacker#SRC_STRIDE}) plus the Iris version/layout verdict IrisCompat records at init
+     * ({@link XhfpRepacker#formatOk()}).
      */
     public static String checkVertexType(ChunkVertexType type, boolean extendedFormat) {
         if (type == null) {
@@ -36,6 +37,10 @@ public class SodiumResultCompatibility {
             if (stride != XhfpRepacker.SRC_STRIDE) {
                 return "Iris mode expects Iris's " + XhfpRepacker.SRC_STRIDE + " B XHFP chunk vertices but the chunk builder uses "
                         + type.getClass().getName() + " (" + stride + " B)";
+            }
+            //Same stride in every Iris version: the layout itself is verified once at init (IrisCompat format gate)
+            if (!XhfpRepacker.formatOk()) {
+                return "Iris's XHFP vertex layout is not the one this LeatherJacket build decodes: " + XhfpRepacker.formatProblem();
             }
             return null;
         }
@@ -344,9 +349,13 @@ public class SodiumResultCompatibility {
     private static volatile boolean loggedXhfp = false;
 
     public static RepackagedSectionOutput repackageXhfp(ChunkBuildOutput result, boolean separateAo) {
+        //The 40 B stride is the same for every Iris version; never decode a layout the init gate did not verify
+        if (!XhfpRepacker.formatOk()) {
+            throw new IllegalStateException("Nvidium: Iris XHFP layout not verified: " + XhfpRepacker.formatProblem());
+        }
         if (!loggedXhfp) {
             loggedXhfp = true;
-            Nvidium.LOGGER.info("Nvidium: repacking Iris XHFP (40 B) chunk geometry into the Iris-mode 16 B format (separateAo=" + separateAo + ")");
+            Nvidium.LOGGER.info("Nvidium: repacking Iris 1.7 XHFP (40 B) chunk geometry into the Iris-mode 16 B format (separateAo=" + separateAo + ")");
         }
 
         var translucent = result.meshes.get(DefaultTerrainRenderPasses.TRANSLUCENT);

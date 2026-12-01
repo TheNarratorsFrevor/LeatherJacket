@@ -1,6 +1,8 @@
 # Nvidium × Iris — frozen contracts
 
-Stack: MC 1.20.1 (yarn 1.20.1+build.10), Sodium 0.5.3, Iris 1.6.11+1.20.1 (compileOnly), Java 17.
+Stack: MC 1.20.1 (yarn 1.20.1+build.10), Sodium 0.5.13 (mc1.20.1-0.5.13-fabric), Iris 1.7.6+1.20.1 (compileOnly; runtime gate
+`>=1.7.6 <1.8.0`, see "Iris 1.7 port"), glsl-transformer 2.0.1 / antlr 4.13.1 (compileOnly, Iris's JiJ versions), Java 17.
+(Until v0.3.0: Sodium 0.5.3 + Iris 1.6.11; the 1.6.11 XHFP layout is no longer decoded.)
 Build: `JAVA_HOME=~/.jdks/jdk-17.0.21.1+2 ./gradlew build --no-daemon -q` → `build/libs/`.
 
 Iris-touching classes live ONLY in `me.cortex.nvidium.iris` and are only reached behind `IrisCheck.IRIS_LOADED`
@@ -25,7 +27,9 @@ occlusion raster shaders. The sections below name the owner of each feature.
 
 ## Java contracts
 See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
-- `IrisMode.extendedFormat / separateAo / isActive()` — set by `IrisCompat.updateModeAtInit()` which E calls at RSM `<init>` TAIL before creating the renderer.
+- `IrisMode.extendedFormat / separateAo / isActive()` — set by `IrisCompat.updateModeAtInit()`, called from the RSM constructor's
+  ChunkBuilder `@ModifyArg` (before the renderer and `regions` exist). It also runs the Iris version / XHFP layout gate.
+- `IrisCompat.shouldDisableTerrainGpuCulling()` (= `frustum.culling=false` OR `occlusion.culling=false`) feeds scene flags bit0.
 - `IrisCompat`: `updateModeAtInit, isCurrentPipelineBlacklisted, blacklistCurrent(reason, cause), lastBlacklistReason, isShadowPassActive, hasShadowPass`.
 - `IrisTerrainPrograms.current()` → null (no pipeline yet: skip terrain draws this frame) | programs | throws `UnsupportedPackException` (E catches → `IrisCompat.blacklistCurrent`, skip draw).
 - `IrisTerrainProgram.begin(matrices, pass) / rebind() / setTaskMode(mode) / end(pass) / quadsPerMeshlet()`; modes `MODE_PRIMARY=0, MODE_TEMPORAL=1, MODE_SHADOW=2`.
@@ -36,13 +40,24 @@ See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
 ## GPU data contracts
 
 ### A → B: vertex record in Iris mode — 16 B/vertex (`uvec4 V`), 4 vertices per quad, unchanged quad layout/ordering
-- `V.x` = x u16 | y u16<<16 ; `V.y` bits 0-15 = z u16 ; (positions decode exactly as today: `p*(32/65536) - 8`)
-- `V.y` bits 16-23 = `!separateAo`: `(blockLight8 & 15) | (skyLight8 & 15)<<4` ; `separateAo`: AO byte (0..255)
+Source: Iris 1.7.6 XHFP (40 B; 20 bit positions hi/lo at 0/4, colour 8, 15 bit + bias-sign uv 12, light block/sky bytes
+16/17 clamped to [8,248], material 18, section 19, midTex 20, blockId 32, renderType 34, midBlock 36, lightValue 39), see the
+`XhfpRepacker` class comment. Golden bytes from the real encoder: `src/test/.../GoldenData.java`.
+- `V.x` = x u16 | y u16<<16 ; `V.y` bits 0-15 = z u16 ; u16 = `min(0xFFFF, (p20 + 8) >> 4)` (Iris's 20 bit value rounded to 1/2048
+  block; decode `p*(32/65536) - 8`). Iris's own VS uses the full 20 bits: positions differ by at most 1/4096 block.
+- `V.y` bits 16-23 = `!separateAo`: `(blockLight8 & 15) | (skyLight8 & 15)<<4` ; `separateAo`: AO byte (colour alpha, 0..255)
 - `V.y` bits 24-31 = byte k (k = vertex index in quad 0..3, LSB first) of the 32-bit per-quad word **Q**
-- `V.z` bits 0-23 = RGB (`!separateAo`: premultiplied by AO like Sodium Compact; `separateAo`: raw RGB) ; bits 24-27 = `blockLight8>>4` ; bits 28-31 = `skyLight8>>4` (`separateAo`: rounded, `min(15, (light8+8)>>4)`, since the low nibbles are not stored)
-- `V.w` = u u16 | v u16<<16 (normalized /65536, same as today)
-- **Q**: bits 0-15 blockId (u16, 0xFFFF = -1) ; 16-17 renderType+1 (0 = none/-1, 1 = 0, 2 = 1) ; 18 mip enable ; 19 alpha-cutoff≠0 ; 20-23 / 24-27 / 28-31 block-local x / y / z (0..15) within the section.
-- In Iris mode the vanilla bits that used to live in `V.y` 16-18 (cutoff idx, mip) are gone: Q bit 18 = mip, Q bit 19 = cutout (0.1 cutoff semantics; the pack FS does its own alpha test anyway).
+- `V.z` bits 0-23 = RGB (`!separateAo`: premultiplied by alpha, rounded; `separateAo`: raw RGB) ; bits 24-27 / 28-31 = block / sky
+  light high nibble (`!separateAo`: `light8>>4`, exact 8 bit light with the byte 6 nibbles) or, with `separateAo`, a 4 bit code
+  `n = light8 <= 8 ? 0 : min(15, (light8+8)>>4)` decoded as `n == 0 ? 8 : n<<4` (exact for Iris's dark value 8 and whole levels).
+- `V.w` = raw XHFP u u16 | v u16<<16: 15 bit coordinate (1/32768 units) | bit 15 = bias sign, exactly Sodium 0.5.11+'s encoding
+  (`_get_texcoord()` / `_get_texcoord_bias()`).
+- **Q**: bits 0-15 blockId (u16, 0xFFFF = -1) ; 16-17 renderType+1 (0 = none/-1, 1 = 0, 2 = 1) ; 18-21 lightValue (block light
+  emission 0..15, Iris 1.7 `at_midBlock.w`) ; 22-23 / 24-25 / 26-27 dx / dy / dz ; 28-31 zero. The section-local block is
+  `anchor(p0) - d` per axis with `anchor(p) = ceil(p + 1.5) - 1` of vertex 0's decoded record position (exact in float); exact
+  whenever vertex 0 lies in (L-1.5, L+2.5], the only range Iris's 8 bit midBlock can express (exhaustive test in XhfpRepackerTest).
+- The material bits (mip, alpha cutoff) are not carried: no Iris-path shader reads them (the pack FS does its own alpha test,
+  the solid/cutout split uses the pass layout + split record).
 
 ### B ↔ C: mesh shader composition
 Final mesh source is composed by D in this order:
@@ -56,21 +71,27 @@ Final mesh source is composed by D in this order:
 Names the **converter body** declares (plain globals, no qualifiers) and the wrapper writes before calling `nvd_assignAttributes(); iris_vertMain();`:
 ```glsl
 vec3  nvd_in_pos;      // camera-relative position (what Iris getVertexPosition().xyz yields for Sodium)
-vec2  nvd_in_uv;       // normalized atlas uv (u16/65536)
-ivec2 nvd_in_light;    // block,sky light 0..255 (Sodium a_LightCoord semantics)
+vec2  nvd_in_uv;       // Iris _get_texcoord(): (raw & 0x7FFF) / 32768 (still shrunk by one step towards the sprite centre)
+vec2  nvd_in_uvBias;   // Iris _get_texcoord_bias(): +1 / -1 from bit 15; the patched VS adds bias * u_TexCoordShrink
+ivec2 nvd_in_light;    // block,sky light 8..248 (Iris a_LightAndData.xy semantics; _vert_tex_light_coord = vec2(...))
 vec4  nvd_in_color;    // what Sodium _vert_init puts in _vert_color (rgb, a = ao when separateAo else 1)
 vec4  nvd_attr_iris_Normal;      // xyz normalized face normal, w 0
 vec4  nvd_attr_at_tangent;       // xyz tangent, w = ±1
-vec4  nvd_attr_mc_midTexCoord;   // xy = EXACT value the GL attribute mc_midTexCoord delivers for Iris's XHFP format, zw = 0,1
+vec4  nvd_attr_mc_midTexCoord;   // xy = round(avg uv * 32768) as the u16 attribute delivers it (Iris 1.7 scales by 1/32768; ±1 unit), zw = 0,1
 vec4  nvd_attr_mc_Entity;        // (blockId, renderType, 0, 1) as the short2 attribute delivers it (non-normalized ints → float)
-vec4  nvd_attr_at_midBlock;      // xyz as the byte attribute delivers it (signed, non-normalized; 0 only for voxelized light blocks, i.e. real renderType 0 = Q field 1, matching Iris ignoreMidBlock), w 1 (3-component attribute, GL default)
+vec4  nvd_attr_at_midBlock;      // xyz as the byte attribute delivers it (signed, non-normalized; 0 only for voxelized light blocks, i.e. real renderType 0 = Q field 1, matching Iris ignoreMidBlock), w = lightValue (Iris 1.7 4-component attribute, block light emission, also for light voxel quads)
 int   iris_VertexID;   // (quadIdx<<2)+corner
 vec4  iris_vs_Position; // written by converted VS (former gl_Position)
 float iris_vs_PointSize;
 ```
-The converter replaces `_vert_init()`'s body to read `nvd_in_*` (and `_draw_id = 0u`), replaces `u_RegionOffset` with `vec3(0)`,
-and `nvd_assignAttributes()` assigns every former `in` attribute from the matching `nvd_attr_*` (or `nvd_in_*` for `a_Color/a_TexCoord/a_LightCoord`;
-`a_PosId` → `uvec4(0)`), converting from canonical vec4 to the declared type; unknown attributes get `vec4(0,0,0,1)` converted + a logged warning.
+The converter replaces `_vert_init()`'s body to read `nvd_in_*` (and `_draw_id = 0u`; `_vert_tex_diffuse_coord_bias = nvd_in_uvBias`
+only when the shader declares it; `_vert_tex_light_coord` converted to its declared type), replaces `u_RegionOffset` with `vec3(0)`,
+and `nvd_assignAttributes()` assigns every former `in` attribute from the matching `nvd_attr_*` (or `nvd_in_*` for `a_Color` /
+`a_LightAndData`; Iris's other Sodium inputs `a_Position` / `a_TexCoord` (read only by the replaced `_vert_init` and its now dead
+helpers) and the 1.6 names `a_PosId` / `a_LightCoord` get fixed values without a warning), converting from canonical vec4 to the
+declared type; unknown attributes get `vec4(0,0,0,1)` converted + a logged warning. `uniform vec2 u_TexCoordShrink` stays a
+uniform: `IrisTerrainProgram` uploads it (Iris/Sodium formula `1/32768 - (1/atlasSize)/2^subTexelBits`) in `begin`, `activateFrom`
+and the split/prepass partners' `uploadPassUniforms`.
 `nvd_copyOut(uint slot)` copies every former `out` varying into its mesh output array element `[slot]`.
 The wrapper writes `gl_MeshVerticesNV[slot].gl_Position = iris_vs_Position;` itself, plus indices and `gl_PrimitiveCountNV`.
 **Reserved prefix**: the wrapper only declares names starting with `nvd_` / `NVD_` (and the frozen names above are declared ONLY by the body).
@@ -186,7 +207,7 @@ so no section Iris+Sodium would draw is ever culled. (Every test is monotone in 
 "outside" the cull box/planes more often and touches the keep box at least as often.) Offline check:
 `verify2/X/src/ReversedCullTest.java` (1.2M random Sodium section boxes vs Iris's own `testAab`: 0 violations; the old
 `CullTest` for Advanced still 0). Planes/box are relative to the viewport `CameraTransform`; if it differs
-from the renderLayer camera (it does not in Iris 1.6.11) the planes' `w` is shifted exactly and the box widened conservatively.
+from the renderLayer camera (it does not in Iris 1.6.11 / 1.7.6) the planes' `w` is shifted exactly and the box widened conservatively.
 
 `lightDir` = `positiveZ` of the shadow model-view (the shadow camera sits at the light looking down −Z, Iris `ShadowMatrices`);
 fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLightPositionInWorldSpace`, normalized), then +Y.
@@ -207,7 +228,7 @@ Packs that write a voxel volume / images / buffers from the shadow pass (Complem
 `imageStore` in the shadow VS + `shadow.culling=reversed`; BSL MULTICOLORED_BLOCKLIGHT: `imageStore` + reversed) need every
 section Iris would draw, on the map or not. `IrisTerrainPrograms.shadowWritesImages()` (static `currentShadowWritesImages()`,
 null = inactive, else a reason; once per pipeline, never throws) fires on: Iris `ShadowRenderer.packHasVoxelization`
-(reflection, optional; in 1.6.11 = shadow geometry shader, which Nvidium blacklists anyway), Iris `packCullingState ==
+(reflection, optional; shadow geometry shader (blacklisted anyway) or, in 1.7, images used in the shadow pass), Iris `packCullingState ==
 REVERSED` (reflection), or `imageStore` / `imageAtomic*` / `atomicCounter*` / `atomic*(` / SSBO (`buffer X {`, `std430`) in
 the Iris-patched shadow VS/GS/cutout FS/FS. `ShadowPass` additionally treats the Iris reversed frustum class itself as
 voxelizing. While it fires, the EFFECTIVE flags drop `ShadowPass.VOXEL_GUARDED_FLAGS` = XY clip, light-face cull, distance cap,
@@ -402,3 +423,22 @@ dithered discard is entity-only and its water lift / waving touch non-opaque blo
 neighbouring section, and sub-texel rasterisation differences at grazing edges (the same class Iris itself has) are not
 covered. Profiler: culled sections count into the existing shadow `culled` GPU counter (bit5); the F3 line reports
 unreached/target sections, job time, force-cleared sections.
+
+## Iris 1.7 port (branch homestead: Sodium 0.5.13 + Iris 1.7.6)
+- **Version / layout gate** (`IrisCompat.verifyXhfpLayout`, once per session, from `updateModeAtInit` when the extended format
+  is on): Iris version in `>=1.7.6 <1.8.0` (FabricLoader `VersionPredicate`), `XHFPModelVertexType.STRIDE/POSITION_MAX_VALUE/
+  TEXTURE_MAX_VALUE` read reflectively (40 / 2^20 / 2^15), and one quad encoded by Iris's real XHFP encoder checked field by field
+  (`XhfpRepacker.checkEncodedQuad`) and through the repack (local block, light value). Verdict in `XhfpRepacker.formatOk()`.
+  On failure: the current pipeline is blacklisted (no reload; `isCurrentPipelineBlacklisted()` is true for every pack while
+  `IrisMode.extendedFormat`), log once, Sodium+Iris render the pack. `SodiumResultCompatibility.checkVertexType` (per build) and
+  `repackageXhfp` refuse to decode while `formatOk()` is false. The vanilla (no shaderpack) path does not depend on it.
+- **Tessellation** (new in Iris 1.7): a tess control/eval stage on the terrain cutout, water or shadow program blacklists the
+  pack (`UnsupportedPackException`); one on the terrain solid program only turns the split / depth prepass off.
+- **`occlusion.culling=false`** (new pack property): OR-ed into scene flags bit0 through `shouldDisableTerrainGpuCulling()`
+  (the async BFS already follows `chunkCullingEnabled`, which Iris clears).
+- **Scene flags bit1** (Sodium "block face culling" off): the Iris opaque task draws every facing bin (`nvd_useBlockFaceCulling()`
+  in `task_scene.glsl`); empty facing bins are skipped like `terrain/task_common.glsl`. The shadow scene writes w = 0.
+- **Block-entity shadows**: with async_bfs LJ cancels `SodiumWorldRenderer.renderBlockEntities`, which bypassed Iris's
+  "lights only" shadow filter; `MixinSodiumWorldRenderer` now reads Iris's merged static `renderLightsOnly` reflectively (fail
+  open, log once) and keeps only light emitters in the Iris shadow pass, and reports the count to Iris's `beList`.
+

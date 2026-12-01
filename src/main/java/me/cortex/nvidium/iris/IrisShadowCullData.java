@@ -16,7 +16,7 @@ import java.lang.reflect.Field;
  * field missing, unexpected value) logs a single warning and permanently degrades that frustum class to
  * {@link #KIND_UNSUPPORTED}, which makes the caller fall back to region-only culling (the v0.2.5 behaviour).</p>
  *
- * <p>Iris semantics replicated (Iris 1.6.11, sodiumCompatibility MixinAdvancedShadowCullingFrustum /
+ * <p>Iris semantics replicated (Iris 1.6.11, unchanged in 1.7.6 apart from the package (net.irisshaders.iris.shadows.frustum), sodiumCompatibility MixinAdvancedShadowCullingFrustum /
  * MixinBoxCullingFrustum / MixinNonCullingFrustum / MixinCullEverythingFrustum), all in the camera-relative space of the
  * Viewport's CameraTransform:</p>
  * <ul>

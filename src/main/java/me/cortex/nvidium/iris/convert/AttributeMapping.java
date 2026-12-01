@@ -12,18 +12,22 @@ public final class AttributeMapping {
     /** Expression used for any attribute we don't know: GL's default for an unbound generic attribute. */
     public static final String UNKNOWN = "vec4(0.0, 0.0, 0.0, 1.0)";
 
-    private static final Map<String, String> CANONICAL = Map.of(
-            "iris_Normal", "nvd_attr_iris_Normal",
-            "at_tangent", "nvd_attr_at_tangent",
-            "mc_midTexCoord", "nvd_attr_mc_midTexCoord",
-            "mc_Entity", "nvd_attr_mc_Entity",
-            "at_midBlock", "nvd_attr_at_midBlock",
-            // Sodium inputs. Only Iris's _vert_init() (which we replace) reads these, except a_LightCoord, which
-            // SodiumCoreTransformer substitutes for vaUV2 and reads directly. Give each its raw GL attribute value.
-            "a_Color", "nvd_in_color",
-            "a_TexCoord", "vec4(nvd_in_uv * 65536.0, 0.0, 1.0)",
-            "a_LightCoord", "vec4(vec2(nvd_in_light), 0.0, 1.0)",
-            "a_PosId", "vec4(0.0)"
+    private static final Map<String, String> CANONICAL = Map.ofEntries(
+            Map.entry("iris_Normal", "nvd_attr_iris_Normal"),
+            Map.entry("at_tangent", "nvd_attr_at_tangent"),
+            Map.entry("mc_midTexCoord", "nvd_attr_mc_midTexCoord"),
+            Map.entry("mc_Entity", "nvd_attr_mc_Entity"),
+            Map.entry("at_midBlock", "nvd_attr_at_midBlock"),
+            // Sodium inputs (Iris 1.7.6 SodiumTransformer.injectVertInit). Only Iris's _vert_init() (which the converter
+            // replaces) and its helpers (_get_texcoord, _get_texcoord_bias, _deinterleave_u20x3, dead after the
+            // replacement) read them; they are fed values for completeness, never with an "unknown attribute" warning.
+            Map.entry("a_Color", "nvd_in_color"),
+            Map.entry("a_Position", "vec4(0.0)"),
+            Map.entry("a_TexCoord", "vec4(0.0)"),
+            Map.entry("a_LightAndData", "vec4(vec2(nvd_in_light), 0.0, 0.0)"),
+            // Iris 1.6 names, only seen in Iris's stale built-in default terrain shader (pack without any gbuffers program)
+            Map.entry("a_LightCoord", "vec4(vec2(nvd_in_light), 0.0, 1.0)"),
+            Map.entry("a_PosId", "vec4(0.0)")
     );
 
     /** @return canonical vec4 expression, or null if the attribute is unknown. */
