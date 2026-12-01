@@ -35,7 +35,7 @@ layout(std140, binding = 0) uniform NvdTaskScene {
     readonly restrict uint8_t *shadowLightReach;       // 136
     readonly restrict uint8_t *sectionVisibility;      // 144
     readonly restrict uvec2 *terrainCommandBuffer;     // 152
-    // 160: SHADOW scene only = shadow cull block (ShadowPass, 256 B, see terrain/iris/task_shadow_cull.glsl).
+    // 160: SHADOW scene only = shadow cull block (ShadowPass, 272 B, see terrain/iris/task_shadow_cull.glsl).
     //      Main scene: the (unused here) translucency command buffer; never read outside shadow mode.
     readonly restrict vec4 *shadowCull;                // 160
     readonly restrict uint16_t *sortingRegionList;     // 168

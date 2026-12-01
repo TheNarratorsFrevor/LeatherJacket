@@ -18,6 +18,11 @@ The non-Iris (vanilla Sodium) path must stay byte-for-byte behaviourally identic
 | E pipeline+shadow | `RenderPipeline.java`, `NvidiumWorldRenderer.java`, `renderers/*` (new `renderers/IrisTerrainRasterizer.java`, new `ShadowPass.java` or `renderers/ShadowPass.java`), `managers/*`, all `mixin/**`, `nvidium.mixins.json`, `config/*`, `sodiumCompat/IrisCheck.java`, `Nvidium.java` |
 | lead | `iris/IrisMode.java`, `iris/UnsupportedPackException.java`, this doc |
 
+Round 2 (perf2) crossed these lines on purpose: X edited `iris/IrisTerrainPrograms.java` (voxelization guard),
+W edited `SectionManager`, `MixinRenderSectionManager`, `NvidiumWorldRenderer`, `RenderPipeline`, `ShadowPass` (light-reach hooks),
+Y edited `RenderPipeline`, `AsyncOcclusionTracker`, `MixinRenderSectionManager`, `IrisTerrainProgram`, the converter and the
+occlusion raster shaders. The sections below name the owner of each feature.
+
 ## Java contracts
 See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
 - `IrisMode.extendedFormat / separateAo / isActive()` — set by `IrisCompat.updateModeAtInit()` which E calls at RSM `<init>` TAIL before creating the renderer.
@@ -125,6 +130,22 @@ Two stages, both per shadow frame, both driven by runtime config (no program reb
 2. **GPU, per section** (`nvd_sectionOutsideClip` hook in both task shaders, shadow mode only): full 16³ section box
    (+0.5 block margin, never the tight geometry box) tested against the shadow cull block.
 
+### Scene pointer offsets that differ from the main scene (frozen)
+| Offset | Main scene | SHADOW scene (`ShadowPass`) |
+|---|---|---|
+| 76 (`chunkPosition.w`) | flags, bit0 = Iris `frustum.culling=false` | 0 |
+| 112 | region index list | shadow region index list (after the cull block) |
+| 136 | region visibility | main region visibility, or with cull flag bit7 the light-reach byte grid (`shadowLightReach`) |
+| 144 | section visibility | main section visibility, or with occlusion requested ShadowOcclusion's private buffer (read only with bit4) |
+| 152 | terrain command buffer | shadow command list |
+| 160 | translucency command buffer | shadow cull block |
+| 184 | statistics buffer | main statistics, or with bit5 (profiler) the `{drawn, culled}` slot |
+
+168 (`sortingRegionList`) and 176 (`terrainData`) are copied unchanged. `ShadowOcclusion`'s scene copies 136/160 from the
+shadow scene. No other offset is overridden. 120/128/176 are read in shadow mode; 168 is only declared by the Iris task/mesh shaders
+but stays reserved (main meaning). A new shadow-only address therefore goes into the cull block as a `uvec2` in a vec4 at
+offset 272+, not into a scene pointer slot.
+
 ### Shadow cull block (frozen, 272 B, 16 B aligned; grown from 240 B by perf2-X (h2) and perf2-W (h3))
 Lives in the shadow scene buffer directly after the scene data (`alignUp(SCENE_SIZE,16)`), followed by the shadow region
 index list (scene offset 112 points there). Its address is stored at **scene offset 160 of the SHADOW scene only**
@@ -178,6 +199,8 @@ fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLig
 | `shadow_distance_cap` | 0 | chunks; bit3: camera-centred cube of ±cap×16 blocks (all 3 axes). Pack-visible (shadows end at the cap). |
 | `shadow_light_reach_cull` | false | opt-in, experimental, meant to be invisible: bit7, see "Shadow light-reach culling". |
 | `shadow_light_face_cull` | false | opt-in, visible: the opaque shadow task drops the axis facings (Sodium order +X,+Y,+Z,-X,-Y,-Z) whose normal points at the light (`dot(n, lightDir) > 1e-3`); the unassigned facing is always kept; translucent shadow is untouched. Changes acne / peter-panning / leaks (Iris disables back-face culling in shadow). |
+| `shadow_occlusion_cull` | false | opt-in, experimental: bit4 + offset 144, see "Shadow occlusion culling". Voxel-guarded. |
+| `iris_reassociate_matrices` | false | opt-in, experimental, converter only (no cull-block bits): see "Integration notes". Rebuilds the programs on apply. |
 
 ### Voxelization guard (plan2 §1.3, owner X: `IrisTerrainPrograms.shadowWritesImages`, `ShadowPass`, Shader Perf page)
 Packs that write a voxel volume / images / buffers from the shadow pass (Complementary COLORED_LIGHTING > 0:
