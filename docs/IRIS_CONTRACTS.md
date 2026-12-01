@@ -107,7 +107,7 @@ Two stages, both per shadow frame, both driven by runtime config (no program reb
 2. **GPU, per section** (`nvd_sectionOutsideClip` hook in both task shaders, shadow mode only): full 16³ section box
    (+0.5 block margin, never the tight geometry box) tested against the shadow cull block.
 
-### Shadow cull block (frozen, 240 B, 16 B aligned)
+### Shadow cull block (frozen, 256 B, 16 B aligned; grown from 240 B by perf2-X)
 Lives in the shadow scene buffer directly after the scene data (`alignUp(SCENE_SIZE,16)`), followed by the shadow region
 index list (scene offset 112 points there). Its address is stored at **scene offset 160 of the SHADOW scene only**
 (`task_scene.glsl` declares it `readonly restrict vec4 *shadowCull`); the main scene keeps the translucency command buffer
@@ -118,11 +118,15 @@ there and no Iris task/mesh shader reads offset 160 outside shadow mode.
 | 0 | `vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }` (uints as raw bits) |
 | 16 | `vec4 h1 = { vec3 lightDir (unit, world axes, FROM terrain TO light); float distanceCapBlocks (+inf = none) }` |
 | 32 | `vec4 planes[13]` — `(a,b,c,w)`, inside iff `a*x+b*y+c*z+w >= 0`, x/y/z relative to the renderLayer camera |
+| 240 | `vec4 h2 = { float keepHalf (Iris reversed voxel keep box, blocks, +inf = keep all; read only with bit6); 0; 0; 0 }` (yzw reserved, written 0) |
 
 Flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (consumer: `nvd_shadowLightFaceDropMask`, opaque
 shadow task only), bit3 distance cap, bit4 shadow occlusion results valid (set only by `ShadowPass.setOcclusionValid` after `ShadowOcclusion` ran for the current command list; consumer `nvd_shadowOccluded`, both shadow tasks; see "Shadow occlusion culling"), bit5 profiler section
 counters (extension, only with `-Dnvidium.profile`: the SHADOW scene's offset 184 (`statistics_buffer`) then points at a
-u32 `{drawn, culled}` slot owned by `ShadowPass.ProfileCounters`; no shadow-mode task path uses offset 184 otherwise).
+u32 `{drawn, culled}` slot owned by `ShadowPass.ProfileCounters`; no shadow-mode task path uses offset 184 otherwise). bit6 Iris reversed
+frustum (only with bit0, see the dispatch table), bit7 light-reach cull results valid (allocated for the plan2 §1.1 W1
+agent; no consumer yet; must be set in place like bit4 and is masked by the voxelization guard). Bits 8-31 free.
+Extra cull-block data goes after `h2` (offset 256+), growing `ShadowPass.CULL_BLOCK_SIZE`; the region index list follows the block.
 The shader treats `boxHalf`/cap ≥ 1e30 as "none".
 
 ### Iris frustum dispatch (`IrisShadowCullData`, name-based reflection, MethodHandles resolved once, warn-once)
@@ -132,10 +136,14 @@ The shader treats `boxHalf`/cap ≥ 1e30 as "none".
 | `BoxCullingFrustum` | box only | `MixinBoxCullingFrustum.testAab` |
 | `NonCullingFrustum` | none (bit0 clear) | |
 | `CullEverythingFrustum` | `prepare` returns 0 (nothing drawn) | |
-| `ReversedAdvancedShadowCullingFrustum`, unknown classes, reflection failure, non-finite planes | bit0 clear → region-only culling (v0.2.5 behaviour) | |
+| `ReversedAdvancedShadowCullingFrustum` (`KIND_REVERSED`; `shadow.culling=reversed`) | box ±`distanceCuller.maxDistance` (h0.x, +inf if null) culls; else, with bit6 (set iff `boxCuller` ≠ null), a box touching the keep cube ±`boxCuller.maxDistance` (h2.x) is kept without the plane test; else the planes | `ReversedAdvancedShadowCullingFrustum.testAab` (Iris class itself, overrides the mixin's) |
+| unknown classes, reflection failure, non-finite planes | bit0 clear → region-only culling (v0.2.5 behaviour) | |
 
 Iris tests the section box centre ±8.0 (Sodium `OcclusionCuller`), with no margin; ours is a strict superset (+0.5 block),
-so no section Iris+Sodium would draw is ever culled. Planes/box are relative to the viewport `CameraTransform`; if it differs
+so no section Iris+Sodium would draw is ever culled. (Every test is monotone in the box: a larger box is never
+"outside" the cull box/planes more often and touches the keep box at least as often.) Offline check:
+`verify2/X/src/ReversedCullTest.java` (1.2M random Sodium section boxes vs Iris's own `testAab`: 0 violations; the old
+`CullTest` for Advanced still 0). Planes/box are relative to the viewport `CameraTransform`; if it differs
 from the renderLayer camera (it does not in Iris 1.6.11) the planes' `w` is shifted exactly and the box widened conservatively.
 
 `lightDir` = `positiveZ` of the shadow model-view (the shadow camera sits at the light looking down −Z, Iris `ShadowMatrices`);
@@ -144,10 +152,28 @@ fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLig
 ### Config (NvidiumConfig, owner D)
 | Field | Default | Effect |
 |---|---|---|
-| `shadow_section_cull` | true | bit0 (per-section Iris frustum cull). Off = v0.2.5 region-only culling. Pack-invisible (Iris parity). |
+| `shadow_section_cull` | true | bit0 (per-section Iris frustum cull; with the Iris reversed frustum also bit6). Off = v0.2.5 region-only culling. Pack-invisible (Iris parity). |
 | `shadow_clip_xy` / `shadow_clip_slack` | false / 1.10 | bit1: cull sections/regions whose box is outside the undistorted shadow ortho square ×slack in light-space **X/Y only, never Z**. Slack is clamped to [1, 16]. **May clip distant shadows** with radial distortion (casters outside the square whose receivers map inside along the diagonals) and **breaks cascaded/tiled shadow maps**. |
 | `shadow_distance_cap` | 0 | chunks; bit3: camera-centred cube of ±cap×16 blocks (all 3 axes). Pack-visible (shadows end at the cap). |
 | `shadow_light_face_cull` | false | opt-in, visible: the opaque shadow task drops the axis facings (Sodium order +X,+Y,+Z,-X,-Y,-Z) whose normal points at the light (`dot(n, lightDir) > 1e-3`); the unassigned facing is always kept; translucent shadow is untouched. Changes acne / peter-panning / leaks (Iris disables back-face culling in shadow). |
+
+### Voxelization guard (plan2 §1.3, owner X: `IrisTerrainPrograms.shadowWritesImages`, `ShadowPass`, Shader Perf page)
+Packs that write a voxel volume / images / buffers from the shadow pass (Complementary COLORED_LIGHTING > 0:
+`imageStore` in the shadow VS + `shadow.culling=reversed`; BSL MULTICOLORED_BLOCKLIGHT: `imageStore` + reversed) need every
+section Iris would draw, on the map or not. `IrisTerrainPrograms.shadowWritesImages()` (static `currentShadowWritesImages()`,
+null = inactive, else a reason; once per pipeline, never throws) fires on: Iris `ShadowRenderer.packHasVoxelization`
+(reflection, optional; in 1.6.11 = shadow geometry shader, which Nvidium blacklists anyway), Iris `packCullingState ==
+REVERSED` (reflection), or `imageStore` / `imageAtomic*` / `atomicCounter*` / `atomic*(` / SSBO (`buffer X {`, `std430`) in
+the Iris-patched shadow VS/GS/cutout FS/FS. `ShadowPass` additionally treats the Iris reversed frustum class itself as
+voxelizing. While it fires, the EFFECTIVE flags drop `ShadowPass.VOXEL_GUARDED_FLAGS` = XY clip, light-face cull, distance cap,
+occlusion (offset 144 keeps the main pointer, `setOcclusionValid(true)` is refused) and light-reach (bit7); the CPU region
+tests follow the effective flags; the user's config is never written. Bit0 (Iris parity) and bit6 stay.
+`shadowOcclusionBlocker()` = no shadow programs ?: `shadowWritesImages()` ?: world-curvature scan (one detector).
+Visible: F3 `LJ shadow voxel guard: forced off <xy cap face occlusion light-reach> (<reason>)`, a greyed
+"Shadow voxel guard: active" entry on the Shader Perf page and a line in each guarded option's tooltip. Light-reach agent:
+read `ShadowPass.voxelGuardReason()` / rely on the mask; never set bit7 while it is non-null.
+Offline (verify2/X/e2e, harness with pack options): Complementary defaults and profile HIGH: clean on all shadow
+stages; COLORED_LIGHTING=192: shadow VS `imageStore(` fires; BSL MULTICOLORED_BLOCKLIGHT: shadow VS `imageStore(` fires.
 
 ### Frame cache (§3.2)
 The translucent shadow call reuses the command list/scene/cull block built by the opaque call: `prepare` skips the region
@@ -259,7 +285,7 @@ mask, program, representative test off):
 
 **Auto-off** (status string, F3 `LJ shadow occlusion: …`; bit4 cleared): light-face cull on (the pack map then stores back
 faces, which the culled sections would provide), Iris frustum kind ≠ `AdvancedShadowCullingFrustum`, non-orthographic shadow
-projection, pack shadow VS/FS/GS with `imageStore`/`imageAtomic*`/`atomic*(`/`atomicCounter*`/SSBO (`buffer X {`, `std430`)
+projection, the voxelization guard (pack shadow VS/FS/GS with `imageStore`/`imageAtomic*`/`atomic*(`/`atomicCounter*`/SSBO (`buffer X {`, `std430`), reversed culling, Iris packHasVoxelization)
 (`IrisTerrainPrograms.shadowOcclusionBlocker`, scanned once per pipeline), no region bounds. Any exception or GL error
 (checked on the first run and on checked passes) disables it, frees everything and logs once; toggling the option off and
 on retries.

@@ -9,6 +9,7 @@ import me.jellysquid.mods.sodium.client.gl.shader.ShaderParser;
 import net.coderbot.iris.Iris;
 import net.coderbot.iris.gl.framebuffer.GlFramebuffer;
 import net.coderbot.iris.pipeline.SodiumTerrainPipeline;
+import net.coderbot.iris.pipeline.WorldRenderingPipeline;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.NVMeshShader;
@@ -334,10 +335,13 @@ public class IrisTerrainPrograms {
         return built;
     }
 
-    // ---- shadow occlusion gating (perf plan §4.3) ----
-    // Shadow occlusion culling removes hidden shadow geometry, which is only invisible if the pack's shadow programs have
-    // no side effects beyond depth/colour of the frontmost fragment. Image stores/atomics (voxelization), SSBO writes and
-    // atomic counters run for hidden fragments too, so any of them in a shadow stage disables occlusion for the pack.
+    // ---- shadow voxelization guard (perf plan2 §1.3) ----
+    // Packs that voxelize the world in the shadow pass (Complementary COLORED_LIGHTING: imageAtomicMax in the shadow VS;
+    // BSL MULTICOLORED_BLOCKLIGHT: imageStore) need every shadow section inside the voxel volume drawn, whether or not it
+    // lands in the shadow map. Any opt-in that drops shadow geometry Iris+Sodium would draw (XY clip, light-face cull,
+    // distance cap, shadow occlusion, light-reach cull) would silently drop those writes, so ShadowPass forces them off
+    // (effective flags only; the user's config is never changed) while this reports a reason. Image stores/atomics,
+    // SSBO writes and atomic counters run for hidden / off-map geometry too, so all of them count as side effects.
     private static final Pattern SHADOW_SIDE_EFFECT = Pattern.compile(
             "\\b(imageStore|imageAtomic\\w*|atomicCounter\\w*|atomic(Add|Min|Max|And|Or|Xor|Exchange|CompSwap))\\s*\\("
             + "|\\bbuffer\\s+\\w+\\s*\\{"
@@ -351,30 +355,140 @@ public class IrisTerrainPrograms {
             + "|\\.y\\s*[-+]?=[^;]*\\bdot\\s*\\(\\s*([\\w.]+)\\.xz\\s*,\\s*\\1\\.xz\\s*\\)");
     private String shadowSideEffect;
     private boolean shadowSideEffectResolved;
+    private String shadowVoxel;
+    private boolean shadowVoxelResolved;
+    private static boolean warnedVoxelReflection;
 
-    /** null if the pack's shadow stages look side-effect free, else a short reason. Scanned once per pipeline. */
-    public String shadowOcclusionBlocker() {
-        if (!shadowSideEffectResolved) {
-            shadowSideEffectResolved = true;
+    /**
+     * Voxelization guard (plan2 §1.3): null if nothing indicates that the pack's shadow pass writes anything besides the
+     * shadow map, else a short human-readable reason. Fires on any of
+     * <ul>
+     *   <li>Iris's own {@code ShadowRenderer.packHasVoxelization} (1.6.11: the pack has a shadow geometry shader; later
+     *       versions also image use), read by reflection, optional;</li>
+     *   <li>{@code shadow.culling=reversed} in the pack's shaders.properties ({@code ShadowRenderer.packCullingState},
+     *       reflection; at run time ShadowPass also treats the Iris reversed frustum class itself as voxelizing);</li>
+     *   <li>an image store / image atomic / atomic counter / SSBO in the shadow vertex, geometry, cutout fragment or
+     *       fragment shader (Iris-patched, already preprocessed with the pack options).</li>
+     * </ul>
+     * Resolved once per pipeline (the reflection part once the owning Iris pipeline is current). Never throws.
+     * Consumers: ShadowPass (forces the shadow opt-ins off, F3), ShadowOcclusion (through {@link #shadowOcclusionBlocker}),
+     * the Shader Perf options page.
+     */
+    public String shadowWritesImages() {
+        if (!shadowVoxelResolved) {
             String why = null;
+            boolean done = true;
             try {
-                if (shadowOpaque == null && shadowTranslucent == null) {
-                    why = "the pack has no shadow terrain programs";
+                // 1) Iris's own detection + the pack's culling directive
+                WorldRenderingPipeline wrp = IrisCompat.currentPipeline();
+                if (wrp != null && wrp.getSodiumTerrainPipeline() == stp) {
+                    why = irisVoxelizationReason(wrp);
                 } else {
+                    done = false;//not the current pipeline (GUI call during a transition): retry later
+                }
+                // 2) source scan of every shadow stage
+                if (why == null) {
                     String[][] stages = {
                             {"shadow vertex", opt(stp.getShadowVertexShaderSource())},
+                            {"shadow geometry", opt(stp.getShadowGeometryShaderSource())},
                             {"shadow cutout fragment", opt(stp.getShadowCutoutFragmentShaderSource())},
                             {"shadow fragment", opt(stp.getShadowFragmentShaderSource())},
-                            {"shadow geometry", opt(stp.getShadowGeometryShaderSource())},
                     };
                     for (String[] st : stages) {
                         if (st[1] == null) continue;
                         var m = SHADOW_SIDE_EFFECT.matcher(st[1]);
                         if (m.find()) {
-                            why = "the " + st[0] + " shader has side effects ('" + m.group().trim() + "')";
+                            why = "the " + st[0] + " shader writes images/buffers ('" + m.group().trim() + "'), e.g. voxelization";
                             break;
                         }
-                        if (st[0].equals("shadow vertex") || st[0].equals("shadow geometry")) {
+                    }
+                }
+            } catch (Throwable t) {
+                why = "could not read the pack's shadow shader sources (" + t + ")";
+            }
+            if (why != null || done) {
+                shadowVoxel = why;
+                shadowVoxelResolved = true;
+                if (why != null) {
+                    Nvidium.LOGGER.info("[LeatherJacket/Iris] Shadow voxelization guard active for pack '{}': {}. Shadow XY clip, light-face cull, distance cap, occlusion and light-reach culling are forced off for it.", safePackName(), why);
+                }
+            } else {
+                return null;
+            }
+        }
+        return shadowVoxel;
+    }
+
+    /** Iris ShadowRenderer.packHasVoxelization / packCullingState by reflection; null if neither applies or unreadable. */
+    private static String irisVoxelizationReason(WorldRenderingPipeline wrp) {
+        try {
+            Object sr = readField(wrp, "shadowRenderer");
+            if (sr == null) return null;//no shadow pass
+            Object state = readField(sr, "packCullingState");
+            if (state instanceof Enum<?> e && e.name().equals("REVERSED")) {
+                return "the pack uses reversed shadow culling (shadow.culling=reversed, voxel volume)";
+            }
+            Object vox = readField(sr, "packHasVoxelization");
+            if (vox instanceof Boolean b && b) {
+                return "Iris detected voxelization in the shadow pass";
+            }
+        } catch (Throwable t) {
+            if (!warnedVoxelReflection) {
+                warnedVoxelReflection = true;
+                Nvidium.LOGGER.info("[LeatherJacket/Iris] Could not read Iris's shadow voxelization state ({}); relying on the shadow shader scan and the shadow frustum type", t.toString());
+            }
+        }
+        return null;
+    }
+
+    private static Object readField(Object o, String name) throws ReflectiveOperationException {
+        for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(o);
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        throw new NoSuchFieldException(o.getClass().getName() + "." + name);
+    }
+
+    /** {@link #shadowWritesImages()} of the currently cached programs; null if none are built. Never throws. */
+    public static String currentShadowWritesImages() {
+        IrisTerrainPrograms p = cached;
+        try {
+            return p == null ? null : p.shadowWritesImages();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ---- shadow occlusion gating (perf plan §4.3) ----
+    // Shadow occlusion culling removes hidden shadow geometry, which is only invisible if the pack's shadow programs have
+    // no side effects beyond depth/colour of the frontmost fragment: the voxelization guard above covers image/SSBO
+    // writes and atomics (any of them disables occlusion for the pack); world curvature is checked here on top.
+
+    /** null if the pack's shadow stages look side-effect free, else a short reason. Scanned once per pipeline. */
+    public String shadowOcclusionBlocker() {
+        if (!shadowSideEffectResolved) {
+            String why = null;
+            try {
+                if (shadowOpaque == null && shadowTranslucent == null) {
+                    why = "the pack has no shadow terrain programs";
+                } else {
+                    String voxel = shadowWritesImages();
+                    if (voxel == null && !shadowVoxelResolved) {
+                        //Owning Iris pipeline not current (transition): not known yet, refuse for now, retry next call
+                        return "the Iris pipeline is not current yet";
+                    }
+                    why = voxel;
+                    if (why == null) {
+                        String[][] stages = {
+                                {"shadow vertex", opt(stp.getShadowVertexShaderSource())},
+                                {"shadow geometry", opt(stp.getShadowGeometryShaderSource())},
+                        };
+                        for (String[] st : stages) {
+                            if (st[1] == null) continue;
                             var d = SHADOW_DISPLACEMENT.matcher(st[1]);
                             if (d.find()) {
                                 String g = d.group().trim();
@@ -388,6 +502,7 @@ public class IrisTerrainPrograms {
             } catch (Throwable t) {
                 why = "could not read the pack's shadow shader sources (" + t + ")";
             }
+            shadowSideEffectResolved = true;
             shadowSideEffect = why;
             if (why != null) {
                 Nvidium.LOGGER.info("[LeatherJacket/Iris] Shadow occlusion culling unavailable for pack '{}': {}", safePackName(), why);
