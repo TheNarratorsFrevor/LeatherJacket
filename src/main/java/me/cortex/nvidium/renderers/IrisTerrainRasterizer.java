@@ -9,6 +9,11 @@ import me.cortex.nvidium.sodiumCompat.IrisCheck;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 
+import org.lwjgl.opengl.GL11C;
+import org.lwjgl.system.MemoryStack;
+
+import java.nio.ByteBuffer;
+
 import static me.cortex.nvidium.RenderPipeline.GL_DRAW_INDIRECT_ADDRESS_NV;
 import static org.lwjgl.opengl.NVMeshShader.glMultiDrawMeshTasksIndirectNV;
 import static org.lwjgl.opengl.NVVertexBufferUnifiedMemory.glBufferAddressRangeNV;
@@ -39,6 +44,18 @@ public class IrisTerrainRasterizer extends Phase {
             return;
         }
         glBufferAddressRangeNV(GL_DRAW_INDIRECT_ADDRESS_NV, 0, commandAddr, regionCount * 8L);//Bind the command buffer
+
+        //Depth prepass (perf §4.4, opt-in depth_prepass, gbuffer only): depth-only solid draw, then the solid colour draw
+        // with the invariant solid program, then the cutout draw. Only latched by begin() for the gbuffer OPAQUE program.
+        IrisTerrainProgram prepassDepth = program.prepassDepthForPass();
+        if (prepassDepth != null) {
+            IrisTerrainProgram prepassColour = program.prepassColourForPass();
+            if (prepassColour != null && validQpm(prepassDepth) && validQpm(prepassColour)
+                    && rasterWithPrepass(program, prepassDepth, prepassColour, taskMode, regionCount)) {
+                return;
+            }
+            //Not drawn (state unsuitable this pass, or the prepass failed and was disabled): normal path below
+        }
 
         //Solid/cutout split (perf §3.4): when begin() latched a split partner for this pass, draw the solid quads with
         // the Iris SOLID program (no alpha discard, like Sodium+Iris), then the cutout quads with this (cutout) program.
@@ -74,6 +91,100 @@ public class IrisTerrainRasterizer extends Phase {
 
         program.setTaskMode(taskMode);
         glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+    }
+
+    /** Polygon offset of the depth-only draw: pushes the prepass depth slightly away from the camera so the colour
+     *  draw (LEQUAL) passes even if the two programs' positions differed by a few ulp despite 'invariant'. The colour
+     *  draw writes depth, so the final depth buffer holds exact values and the margin only costs a little overdraw on
+     *  near-coplanar surfaces, never a visual change. */
+    private static final float PREPASS_OFFSET_FACTOR = 1.0f, PREPASS_OFFSET_UNITS = 1.0f;
+
+    /**
+     * Prepass draw sequence. On return {@code program} (the cutout program) is current again with its own state, and
+     * every raw GL state this changed (colour mask, polygon offset, depth func) is back to its value at entry.
+     * @return true when the opaque quads were drawn (fully, or as much as possible after a failure that blacklisted the
+     *         pack); false when nothing was drawn yet and the caller must use the normal path.
+     */
+    private boolean rasterWithPrepass(IrisTerrainProgram program, IrisTerrainProgram depth, IrisTerrainProgram colour,
+                                      int taskMode, int regionCount) {
+        //Snapshot the raw state this touches (cheap client-side gets on NVIDIA, only when the prepass is on)
+        boolean depthTest = GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST);
+        boolean depthMask = GL11C.glGetBoolean(GL11C.GL_DEPTH_WRITEMASK);
+        int depthFunc = GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC);
+        if (!depthTest || !depthMask || !(depthFunc == GL11C.GL_LEQUAL || depthFunc == GL11C.GL_LESS)) {
+            //Without depth test + writes the prepass cannot help (and GREATER/ALWAYS/... would make it wrong)
+            IrisGlState.warnOnce("prepassState", "LeatherJacket: depth prepass skipped: unexpected depth state (test="
+                    + depthTest + ", mask=" + depthMask + ", func=0x" + Integer.toHexString(depthFunc) + ")");
+            return false;
+        }
+        boolean[] colourMask = new boolean[4];
+        try (var stack = MemoryStack.stackPush()) {
+            ByteBuffer cm = stack.malloc(4);
+            GL11C.glGetBooleanv(GL11C.GL_COLOR_WRITEMASK, cm);
+            for (int i = 0; i < 4; i++) colourMask[i] = cm.get(i) != 0;
+        }
+        boolean offsetFill = GL11C.glIsEnabled(GL11C.GL_POLYGON_OFFSET_FILL);
+        float offsetFactor = GL11C.glGetFloat(GL11C.GL_POLYGON_OFFSET_FACTOR);
+        float offsetUnits = GL11C.glGetFloat(GL11C.GL_POLYGON_OFFSET_UNITS);
+
+        IrisTerrainProgram current = program;
+        int drawn = 0;//0 nothing, 1 depth, 2 depth + solid colour, 3 all
+        try {
+            // 1. depth only, solid quads
+            depth.activateFrom(current);
+            current = depth;
+            depth.setTaskMode(taskMode | IrisTerrainProgram.FILTER_SOLID | IrisTerrainProgram.NO_STATS);
+            GL11C.glColorMask(false, false, false, false);
+            GL11C.glEnable(GL11C.GL_POLYGON_OFFSET_FILL);
+            GL11C.glPolygonOffset(PREPASS_OFFSET_FACTOR, PREPASS_OFFSET_UNITS);
+            GL11C.glDepthFunc(GL11C.GL_LEQUAL);
+            glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+            drawn = 1;
+            GL11C.glColorMask(colourMask[0], colourMask[1], colourMask[2], colourMask[3]);
+            restorePolygonOffset(offsetFill, offsetFactor, offsetUnits);
+
+            // 2. solid colour with the invariant solid program; LEQUAL so equal depth passes (depth writes stay on:
+            //    exact final depth, and a surface within the offset margin behind the visible one is overwritten later)
+            colour.activateFrom(current);
+            current = colour;
+            colour.setTaskMode(taskMode | IrisTerrainProgram.FILTER_SOLID);
+            glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+            drawn = 2;
+            GL11C.glDepthFunc(depthFunc);
+
+            // 3. cutout quads with the cutout program, exactly as the split does
+            program.activateFrom(current);
+            current = program;
+            program.setTaskMode(taskMode | IrisTerrainProgram.FILTER_CUTOUT);
+            glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+            drawn = 3;
+            return true;
+        } catch (RuntimeException | LinkageError e) {
+            program.disablePrepass("drawing failed after step " + drawn + ": " + e, e);
+            try {
+                GL11C.glColorMask(colourMask[0], colourMask[1], colourMask[2], colourMask[3]);
+                restorePolygonOffset(offsetFill, offsetFactor, offsetUnits);
+                GL11C.glDepthFunc(depthFunc);
+                if (current != program) {
+                    program.activateFrom(current);
+                }
+            } catch (RuntimeException | LinkageError e2) {
+                blacklist("IrisTerrainProgram state restore after a failed depth prepass failed: " + e2, e2);
+                return true;
+            }
+            //Steps 0-1: nothing visible drawn yet -> normal path. Step 2: the solid quads are drawn; redrawing them
+            // in the normal path is harmless (same surfaces), and the cutout quads still need drawing.
+            return drawn >= 3;
+        }
+    }
+
+    private static void restorePolygonOffset(boolean enabled, float factor, float units) {
+        GL11C.glPolygonOffset(factor, units);
+        if (enabled) {
+            GL11C.glEnable(GL11C.GL_POLYGON_OFFSET_FILL);
+        } else {
+            GL11C.glDisable(GL11C.GL_POLYGON_OFFSET_FILL);
+        }
     }
 
     /**
@@ -127,6 +238,10 @@ public class IrisTerrainRasterizer extends Phase {
                 } else if (kind == Kind.SHADOW_OPAQUE) {
                     programs.ensureSplit(true);
                 }
+            }
+            //Depth prepass pair (gbuffer only, opt-in): built lazily on the first frame it is wanted; off = untouched
+            if (kind == Kind.OPAQUE && Nvidium.config != null && Nvidium.config.depth_prepass) {
+                programs.ensurePrepass();
             }
             return switch (kind) {
                 case OPAQUE -> programs.opaque();

@@ -18,6 +18,7 @@
 //                        2 all cutout, 3 mixed); mixed sections have a 16 B record (per-facing solid counts, packed
 //                        like renderRanges, magic 0x5C17 in .w>>16) in the quad slot after their last opaque quad.
 //                        Within each facing the solid quads always precede the cutout quads.
+//                        bit 4 = no statistics (depth prepass draw: the colour draw that follows counts the section)
 
 #extension GL_ARB_shading_language_include : enable
 #pragma optionNV(unroll all)
@@ -308,7 +309,7 @@ void main() {
 
     #ifdef STATISTICS_SECTIONS
     //With the split, a section is counted by its first draw only (solid draw for classes 1/3, cutout draw otherwise)
-    if ((nvd_taskMode & 3u) == 0u && (reqFilter != NVD_FILTER_CUTOUT || ((uint(header.y) >> 26) & 3u) == 2u || ((uint(header.y) >> 26) & 3u) == 0u)) {
+    if ((nvd_taskMode & 19u) == 0u && (reqFilter != NVD_FILTER_CUTOUT || ((uint(header.y) >> 26) & 3u) == 2u || ((uint(header.y) >> 26) & 3u) == 0u)) {
         atomicAdd(nvd_tscene.statistics_buffer+1, 1);
     }
     #endif
@@ -320,6 +321,8 @@ void main() {
     }
 
     #ifdef STATISTICS_QUADS
-    atomicAdd(nvd_tscene.statistics_buffer+2, quadCount);
+    if ((nvd_taskMode & 16u) == 0u) {
+        atomicAdd(nvd_tscene.statistics_buffer+2, quadCount);
+    }
     #endif
 }

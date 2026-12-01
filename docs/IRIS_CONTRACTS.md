@@ -199,3 +199,28 @@ culled; then all faces in one bin (no split, no light-face cull: the original pa
 (`nvd_populateTasksFiltered(..., cull = false, dropMask)`). Offline: verify2/INT/sim/sim2.py (160k cases: solid ∪ cutout
 = unfiltered, no overlap, dropMask = exactly the dropped facings, counter = exactly once per live section).
 
+
+## Depth prepass (perf plan §4.4, config `depth_prepass`, default off, gbuffer only)
+Opt-in. With the option off nothing below is built or run (the two programs are not even compiled; `begin()` latches
+nothing; `raster()` takes the unchanged split / single-draw path).
+
+**Programs:** `Kind.DEPTH_PREPASS` and `Kind.SOLID_INVARIANT` (ordinals 6, 7 — appended after the split partners), built lazily
+by `IrisTerrainPrograms.ensurePrepass()` from `IrisTerrainRasterizer.resolve(OPAQUE)` the first frame the option is on, once
+per pipeline. Both are compiled from the Iris terrain **solid** VS/FS with the same converter output, the same opaque task and
+the same composed mesh stage, plus `NVD_INVARIANT_POSITION` (mesh wrapper redeclares `gl_MeshPerVertexNV` with
+`invariant vec4 gl_Position`) and `NVD_PRECISE_POSITION` (`precise iris_vs_Position;`; if the driver rejects that, both are
+rebuilt without it). DEPTH_PREPASS links an empty fragment shader (`IrisTerrainPrograms.DEPTH_ONLY_FRAGMENT`), solid FB,
+no blend overrides, alpha ref ALWAYS; SOLID_INVARIANT is configured exactly like `SOLID`. The default `SOLID` program is
+never modified. Auto-off (status string, never a blacklist) under the same conditions as the gbuffer split (patched solid
+FS has `discard` / `gl_FragDepth`, solid geometry shader, no solid FB/VS) or when the build fails. Independent of
+`iris_split_solid`.
+
+**Draw sequence** (`IrisTerrainRasterizer.rasterWithPrepass`, per `raster()` call on the gbuffer opaque program, primary and
+temporal): (1) DEPTH_PREPASS, filter SOLID + `NO_STATS` (task-mode bit 4: skip STATISTICS_* counters), colour mask off,
+`GL_POLYGON_OFFSET_FILL` (1, 1), depth func LEQUAL; (2) SOLID_INVARIANT, filter SOLID, colour mask restored, polygon offset
+restored, depth func LEQUAL, **depth writes left on** (final depth is exact; the offset only adds overdraw on near-coplanar
+surfaces); (3) cutout program, filter CUTOUT, depth func restored. Pre-state is read with glGet (colour mask, polygon offset,
+depth func) and restored; skipped for the pass (warn-once) unless depth test + writes are on and the func is LEQUAL/LESS.
+Iris depth state is otherwise never touched; `IrisGlState.capture/restore` still wraps the whole pass. Failures disable the
+prepass for the pipeline (log once) and fall back to the normal path. Shadow passes never get a prepass.
+Status: `IrisTerrainPrograms.currentPrepassStatus()`, F3 line `LJ depth prepass: …`.

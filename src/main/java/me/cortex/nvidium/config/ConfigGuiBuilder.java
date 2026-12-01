@@ -162,7 +162,7 @@ public class ConfigGuiBuilder {
     // (the config field itself always exists and persists).
     static final boolean LIGHT_FACE_CULL_AVAILABLE = true;
     static final boolean SHADOW_OCCLUSION_CULL_AVAILABLE = false;
-    static final boolean DEPTH_PREPASS_AVAILABLE = false;
+    static final boolean DEPTH_PREPASS_AVAILABLE = true;
 
     private static OptionImpl<NvidiumConfig, Boolean> tick(String key, OptionImpact impact, boolean available,
                                                            java.util.function.BiConsumer<NvidiumConfig, Boolean> set,

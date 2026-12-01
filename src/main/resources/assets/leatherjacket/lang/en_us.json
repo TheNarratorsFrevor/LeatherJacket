@@ -44,5 +44,5 @@
   "nvidium.options.shadow_occlusion_cull.name": "Shadow occlusion culling",
   "nvidium.options.shadow_occlusion_cull.tooltip": "Experimental: may change how shadows look. Skips terrain hidden from the sun. Can break packs that do voxel or colored-shadow tricks.",
   "nvidium.options.depth_prepass.name": "Depth prepass",
-  "nvidium.options.depth_prepass.tooltip": "Experimental: may change how shadows look. Draws terrain depth first so the pack's shader runs less. Only helps heavy packs; can flicker on some."
+  "nvidium.options.depth_prepass.tooltip": "Experimental. Draws solid terrain depth first with a cheap depth-only copy of the pack's solid shader, so the pack's expensive terrain shader runs about once per pixel. Costs a second vertex pass, so it only helps heavy packs. Only works for packs whose solid shader does not discard (for example BSL and Sildur's, not Complementary); see the F3 \"LJ depth prepass\" line. If terrain shows holes or flickers, turn it off. Takes effect immediately; the first time builds two extra shader programs (short hitch)."
 }
