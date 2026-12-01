@@ -11,18 +11,23 @@ import me.cortex.nvidium.sodiumCompat.INvidiumWorldRendererGetter;
 import me.cortex.nvidium.sodiumCompat.INvidiumWorldRendererSetter;
 import me.cortex.nvidium.sodiumCompat.IRenderSectionExtension;
 import me.cortex.nvidium.sodiumCompat.IrisCheck;
+import me.cortex.nvidium.sodiumCompat.LjCompactChunkVertex;
+import me.cortex.nvidium.sodiumCompat.SodiumResultCompatibility;
 import me.jellysquid.mods.sodium.client.SodiumClientMod;
 import me.jellysquid.mods.sodium.client.gl.device.CommandList;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkUpdateType;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.executor.ChunkBuilder;
 import me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionInfo;
 import me.jellysquid.mods.sodium.client.render.chunk.region.RenderRegionManager;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
-import me.jellysquid.mods.sodium.client.render.texture.SpriteUtil;
+import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkMeshFormats;
+import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkVertexType;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
+import net.caffeinemc.mods.sodium.api.texture.SpriteUtil;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.world.ClientWorld;
 import org.jetbrains.annotations.NotNull;
@@ -32,6 +37,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -48,13 +54,52 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     @Shadow @Final private Long2ReferenceMap<RenderSection> sectionByPosition;
     @Shadow private @NotNull Map<ChunkUpdateType, ArrayDeque<RenderSection>> rebuildLists;
     @Shadow @Final private int renderDistance;
+    @Shadow @Final private ChunkBuilder builder;
     @Unique private NvidiumWorldRenderer renderer;
     @Unique private Viewport viewport;//Main camera viewport
     @Unique private Viewport nvidium$shadowViewport;//Iris shadow pass viewport (Iris mode only)
 
 
-    @Inject(method = "<init>", at = @At("TAIL"))
-    private void init(ClientWorld world, int renderDistance, CommandList commandList, CallbackInfo ci) {
+    /** The enable decision for this RSM, made once in {@link #nvidium$chooseBuilderVertexType} (null = the hook never ran). */
+    @Unique private Boolean nvidium$decided;
+
+    /**
+     * Sodium 0.5.7+ builds 20-byte vertices; LeatherJacket's vanilla path needs its own 16-byte layout, so the enable
+     * decision has to be made here, while the RSM constructor creates the ChunkBuilder (before {@code <init>} TAIL,
+     * upstream 9cfc18d/96e4df2). The decision is cached and reused at TAIL so the builder format and the renderer agree.
+     * <p>Iris 1.7.6 has a ModifyArg on the same call that returns XHFP iff {@code shouldUseExtendedVertexFormat()};
+     * IrisCompat.updateModeAtInit() reads the same flag on the same thread, and LJ only substitutes Sodium's own
+     * {@code COMPACT} type, so the result is the same whichever ModifyArg runs first.</p>
+     */
+    @ModifyArg(method = "<init>",
+            at = @At(value = "INVOKE",
+                    target = "Lme/jellysquid/mods/sodium/client/render/chunk/compile/executor/ChunkBuilder;<init>(Lnet/minecraft/client/world/ClientWorld;Lme/jellysquid/mods/sodium/client/render/chunk/vertex/format/ChunkVertexType;)V",
+                    remap = true),
+            index = 1, require = 0)
+    private ChunkVertexType nvidium$chooseBuilderVertexType(ChunkVertexType incoming) {
+        if (this.nvidium$decided == null) {
+            this.nvidium$decided = nvidium$decideEnabled();
+        }
+        if (!this.nvidium$decided) {
+            return incoming;
+        }
+        if (IrisMode.extendedFormat) {
+            //Iris mode: Sodium must build Iris's XHFP vertices (Iris's own ModifyArg substitutes them), LJ repacks those
+            return incoming;
+        }
+        if (incoming != ChunkMeshFormats.COMPACT && incoming != LjCompactChunkVertex.INSTANCE) {
+            //Some other mod replaced Sodium's vertex format; LJ cannot consume it
+            Nvidium.LOGGER.error("LeatherJacket disabled for this world renderer: unexpected Sodium chunk vertex type {}", incoming);
+            this.nvidium$decided = false;
+            Nvidium.IS_ENABLED = false;
+            return incoming;
+        }
+        return LjCompactChunkVertex.INSTANCE;
+    }
+
+    /** The former TAIL logic: FORCE_DISABLE / capability / session-disable / Iris state. Sets {@link Nvidium#IS_ENABLED}. */
+    @Unique
+    private static boolean nvidium$decideEnabled() {
         boolean irisBlocked = false;
         if (IrisCheck.IRIS_LOADED) {
             try {
@@ -75,33 +120,131 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
                 Nvidium.LOGGER.error("Nvidium: failed to query Iris state, disabling Nvidium for this world renderer", t);
             }
         }
-        Nvidium.IS_ENABLED = (!Nvidium.FORCE_DISABLE) && Nvidium.IS_COMPATIBLE && !irisBlocked;
-        if (Nvidium.IS_ENABLED && IrisMode.isActive()) {
+        String sessionReason = Nvidium.SESSION_DISABLE_REASON;
+        if (sessionReason != null && !Nvidium.FORCE_DISABLE && Nvidium.IS_COMPATIBLE) {
+            Nvidium.LOGGER.warn("LeatherJacket stays disabled for this session: " + sessionReason);
+        }
+        Nvidium.IS_ENABLED = (!Nvidium.FORCE_DISABLE) && Nvidium.IS_COMPATIBLE && !irisBlocked && sessionReason == null;
+        return Nvidium.IS_ENABLED;
+    }
+
+    @Inject(method = "<init>", at = @At("TAIL"))
+    private void init(ClientWorld world, int renderDistance, CommandList commandList, CallbackInfo ci) {
+        if (this.nvidium$decided == null) {
+            //The ChunkBuilder vertex-type hook did not apply (Sodium changed?): Sodium builds its own 20-byte format,
+            // which LJ cannot render. Stay disabled; Sodium renders normally.
+            Nvidium.IS_ENABLED = false;
+            if (!nvidium$warnedHookMissing) {
+                nvidium$warnedHookMissing = true;
+                Nvidium.LOGGER.error("LeatherJacket disabled: the Sodium ChunkBuilder vertex-type hook did not apply (unsupported Sodium build?)");
+            }
+            return;
+        }
+        if (!this.nvidium$decided) {
+            Nvidium.IS_ENABLED = false;
+            return;
+        }
+
+        //Verify the vertex type the builder actually ended up with (another mod's ModifyArg could run after ours)
+        String formatProblem = nvidium$checkBuilderFormat();
+        if (formatProblem != null) {
+            if (IrisMode.extendedFormat) {
+                //Iris mode: the builder emits whatever Iris/Sodium chose, which Sodium+Iris can render; just stay off
+                Nvidium.IS_ENABLED = false;
+                Nvidium.LOGGER.error("LeatherJacket disabled for this world renderer: " + formatProblem);
+            } else {
+                nvidium$disableForSession(formatProblem, null, nvidium$builderUsesLjFormat());
+                Nvidium.IS_ENABLED = false;
+            }
+            return;
+        }
+
+        Nvidium.IS_ENABLED = true;
+        if (IrisMode.isActive()) {
             Nvidium.LOGGER.info("Nvidium rendering terrain through Iris shaderpack programs (separateAo=" + IrisMode.separateAo + ")");
         }
-        if (Nvidium.IS_ENABLED) {
-            if (renderer != null)
-                throw new IllegalStateException("Cannot have multiple world renderers");
+        if (renderer != null) {
+            Nvidium.LOGGER.error("LeatherJacket: world renderer already present at RSM init, replacing it");
+            try { renderer.delete(); } catch (Throwable t) { Nvidium.LOGGER.error("LeatherJacket: failed to delete stale renderer", t); }
+            renderer = null;
+        }
+        try {
             renderer = new NvidiumWorldRenderer(Nvidium.config.async_bfs?new AsyncOcclusionTracker(renderDistance, sectionByPosition, world, rebuildLists):null);
             renderer.setSodiumSectionMap(sectionByPosition);
             ((INvidiumWorldRendererSetter)regions).setWorldRenderer(renderer);
+        } catch (Throwable t) {
+            if (renderer != null) {
+                try { renderer.delete(); } catch (Throwable t2) { t.addSuppressed(t2); }
+                renderer = null;
+            }
+            ((INvidiumWorldRendererSetter)regions).setWorldRenderer(null);
+            nvidium$disableForSession("failed to create the LeatherJacket world renderer: " + t, t, nvidium$builderUsesLjFormat());
+            Nvidium.IS_ENABLED = false;
+        }
+    }
+
+    @Unique private static boolean nvidium$warnedHookMissing;
+
+    @Unique
+    private ChunkVertexType nvidium$builderVertexType() {
+        try {
+            var ctx = ((ChunkBuilderAccessor) this.builder).nvidium$getLocalContext();
+            return ((ChunkBuildBuffersAccessor) ctx.buffers).nvidium$getVertexType();
+        } catch (Throwable t) {
+            Nvidium.LOGGER.error("LeatherJacket: could not read the ChunkBuilder vertex type", t);
+            return null;
+        }
+    }
+
+    @Unique
+    private boolean nvidium$builderUsesLjFormat() {
+        return nvidium$builderVertexType() == LjCompactChunkVertex.INSTANCE;
+    }
+
+    /** Null if the builder's vertex type matches the mode LJ will render in, else a reason. */
+    @Unique
+    private String nvidium$checkBuilderFormat() {
+        ChunkVertexType type = nvidium$builderVertexType();
+        if (type == null) {
+            return "could not read the ChunkBuilder vertex type";
+        }
+        return SodiumResultCompatibility.checkVertexType(type, IrisMode.extendedFormat);
+    }
+
+    /**
+     * Disable LJ for the rest of the session (log once): the next RSM decides "disabled". Does not touch IS_ENABLED
+     * (callers do, when no renderer exists). If the builder of this RSM emits LJ's 16-byte format, Sodium cannot render
+     * it: queue a world renderer reload so the next RSM builds Sodium's own format.
+     */
+    @Unique
+    private static void nvidium$disableForSession(String reason, Throwable cause, boolean needsReload) {
+        if (Nvidium.SESSION_DISABLE_REASON == null) {
+            Nvidium.SESSION_DISABLE_REASON = reason;
+            Nvidium.LOGGER.error("LeatherJacket disabled for this session, falling back to Sodium: " + reason, cause);
+        }
+        if (needsReload) {
+            Nvidium.scheduleWorldRendererReload();
         }
     }
 
     @Inject(method = "destroy", at = @At("TAIL"))
     private void destroy(CallbackInfo ci) {
-        if (Nvidium.IS_ENABLED) {
-            if (renderer == null)
-                throw new IllegalStateException("Pipeline already destroyed");
-            ((INvidiumWorldRendererSetter)regions).setWorldRenderer(null);
-            renderer.delete();
-            renderer = null;
+        //Keyed on the renderer, not IS_ENABLED (which is global and may have changed since init): always free, never throw
+        if (renderer != null) {
+            try {
+                ((INvidiumWorldRendererSetter)regions).setWorldRenderer(null);
+                renderer.delete();
+            } catch (Throwable t) {
+                Nvidium.LOGGER.error("LeatherJacket: error while destroying the world renderer", t);
+            } finally {
+                renderer = null;
+            }
         }
     }
 
     @Redirect(method = "onSectionRemoved", at = @At(value = "INVOKE", target = "Lme/jellysquid/mods/sodium/client/render/chunk/RenderSection;delete()V"))
     private void deleteSection(RenderSection section) {
-        if (Nvidium.IS_ENABLED) {
+        if (Nvidium.IS_ENABLED && renderer != null) {
             if (Nvidium.config.effectiveRegionKeepDistance() == 32) {
                 renderer.deleteSection(section);
             }
@@ -130,6 +273,9 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Inject(method = "renderLayer", at = @At("HEAD"), cancellable = true)
     public void renderLayer(ChunkRenderMatrices matrices, TerrainRenderPass pass, double x, double y, double z, CallbackInfo ci) {
+        if (renderer != null && pass == DefaultTerrainRenderPasses.SOLID) {
+            nvidium$handleBuildFailure();
+        }
         if (!Nvidium.IS_ENABLED) {
             if (IrisCheck.IRIS_LOADED && pass == DefaultTerrainRenderPasses.SOLID) {
                 try {
@@ -140,7 +286,7 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
             }
             return;
         }
-        if (Nvidium.IS_ENABLED) {
+        if (Nvidium.IS_ENABLED && renderer != null) {
             ci.cancel();
             if (IrisMode.isActive()) {
                 nvidium$renderLayerIris(matrices, pass, x, y, z);
@@ -153,6 +299,31 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
                 renderer.renderTranslucent();
             }
             pass.endDrawing();
+        }
+    }
+
+    /**
+     * A chunk build failed the per-build format guard or the repack threw (builder thread, see
+     * MixinChunkBuilderMeshingTask): fall back on the render thread. Iris mode blacklists the pack (which queues a
+     * reload); the vanilla path disables LJ for the session and reloads. IS_ENABLED stays as is until the reload
+     * replaces this RSM, so uploads keep going to LJ and Sodium never sees LJ-format meshes.
+     */
+    @Unique
+    private void nvidium$handleBuildFailure() {
+        String reason = SodiumResultCompatibility.takeBuildFailure();
+        if (reason == null) {
+            return;
+        }
+        Throwable cause = SodiumResultCompatibility.lastBuildFailureCause();
+        if (IrisMode.isActive()) {
+            try {
+                IrisCompat.blacklistCurrent(reason, cause);
+            } catch (Throwable t) {
+                Nvidium.LOGGER.error("LeatherJacket: failed to blacklist the shaderpack after a chunk build failure", t);
+                nvidium$disableForSession(reason, cause, true);
+            }
+        } else {
+            nvidium$disableForSession(reason, cause, true);
         }
     }
 
@@ -183,7 +354,7 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Inject(method = "getDebugStrings", at = @At("HEAD"), cancellable = true)
     private void redirectDebug(CallbackInfoReturnable<Collection<String>> cir) {
-        if (Nvidium.IS_ENABLED) {
+        if (Nvidium.IS_ENABLED && renderer != null) {
             var debugStrings = new ArrayList<String>();
             renderer.addDebugInfo(debugStrings);
             cir.setReturnValue(debugStrings);
@@ -214,6 +385,9 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Unique
     private boolean isSectionVisibleBfs(RenderSection section) {
+        if (renderer == null) {
+            return true;
+        }
         //The reason why this is done is that since the bfs search is async it could be updating the frame counter with the next frame
         // while some sections that arnt updated/ticked yet still have the old frame id
         int delta = Math.abs(section.getLastVisibleFrame() - renderer.getAsyncFrameId());
@@ -231,12 +405,12 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     private void redirectAnimatedSpriteUpdates(CallbackInfo ci) {
         if (Nvidium.IS_ENABLED && Nvidium.config.async_bfs && SodiumClientMod.options().performance.animateOnlyVisibleTextures) {
             ci.cancel();
-            var sprites = renderer.getAnimatedSpriteSet();
+            var sprites = renderer == null ? null : renderer.getAnimatedSpriteSet();
             if (sprites == null) {
                 return;
             }
             for (var sprite : sprites) {
-                SpriteUtil.markSpriteActive(sprite);
+                SpriteUtil.INSTANCE.markSpriteActive(sprite);
             }
         }
     }
@@ -251,6 +425,14 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
                 ((IRenderSectionExtension)section).isSubmittedRebuild(true);
                 rebuildLists.get(pendingUpdate).add(section);
             }
+        }
+    }
+
+    //Upstream 0304b9a: with the async BFS Sodium's own render lists are empty, report the async visible geometry count
+    @Inject(method = "getVisibleChunkCount", at = @At("HEAD"), cancellable = true)
+    private void nvidium$visibleChunkCount(CallbackInfoReturnable<Integer> cir) {
+        if (Nvidium.IS_ENABLED && Nvidium.config.async_bfs && renderer != null) {
+            cir.setReturnValue(renderer.getAsyncBfsVisibilityCount());
         }
     }
 }

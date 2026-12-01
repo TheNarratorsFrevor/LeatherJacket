@@ -6,13 +6,14 @@ import me.cortex.nvidium.managers.AsyncOcclusionTracker;
 import me.cortex.nvidium.managers.SectionManager;
 import me.cortex.nvidium.util.DownloadTaskStream;
 import me.cortex.nvidium.sodiumCompat.IrisCheck;
+import me.cortex.nvidium.sodiumCompat.LjCompactChunkVertex;
+import me.cortex.nvidium.sodiumCompat.XhfpRepacker;
 import me.cortex.nvidium.util.UploadingBufferStream;
 import me.jellysquid.mods.sodium.client.SodiumClientMod;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
-import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.impl.CompactChunkVertex;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.texture.Sprite;
@@ -28,6 +29,14 @@ import static org.lwjgl.opengl.NVXGPUMemoryInfo.GL_GPU_MEMORY_INFO_CURRENT_AVAIL
 
 public class NvidiumWorldRenderer {
     private static final RenderDevice device = new RenderDevice();
+
+    static {
+        //Both paths upload into one terrain arena sized by this stride
+        if (XhfpRepacker.DST_STRIDE != LjCompactChunkVertex.STRIDE) {
+            throw new IllegalStateException("LeatherJacket: Iris-mode GPU vertex stride (" + XhfpRepacker.DST_STRIDE
+                    + ") != vanilla stride (" + LjCompactChunkVertex.STRIDE + ")");
+        }
+    }
 
     private final UploadingBufferStream uploadStream;
     private final DownloadTaskStream downloadStream;
@@ -50,8 +59,9 @@ public class NvidiumWorldRenderer {
         this.downloadStream = new DownloadTaskStream(device, frames, 8000000);
 
         update_allowed_memory();
-        //this.sectionManager = new SectionManager(device, max_geometry_memory*1024*1024, uploadStream, 150, 24, CompactChunkVertex.STRIDE);
-        this.sectionManager = new SectionManager(device, max_geometry_memory*1024*1024, uploadStream, CompactChunkVertex.STRIDE, this);
+        //GPU record size: LJ's own 16 B vertex (never Sodium's CompactChunkVertex.STRIDE, which is 20 B since Sodium 0.5.7).
+        // The Iris path repacks XHFP into the same 16 B record.
+        this.sectionManager = new SectionManager(device, max_geometry_memory*1024*1024, uploadStream, LjCompactChunkVertex.STRIDE, this);
         this.renderPipeline = new RenderPipeline(device, uploadStream, downloadStream, sectionManager);
 
 
@@ -97,14 +107,25 @@ public class NvidiumWorldRenderer {
     public void renderFrame(Viewport viewport, ChunkRenderMatrices matrices, double x, double y, double z) {
         renderPipeline.renderFrame(viewport, matrices, x, y, z);
 
-        if (sectionManager.terrainAreana.getUsedMB()>(max_geometry_memory-50)) {
-            renderPipeline.removeARegion();
-        }
+        evictUntilUnderLimit();
 
         if (Nvidium.SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER && (System.currentTimeMillis() - last_sample_time) > 60000) {
             last_sample_time = System.currentTimeMillis();
             update_allowed_memory();
         }
+    }
+
+    /** Upstream a4df472/0304b9a: evict regions until terrain memory is 100 MB under the limit (bounded, never spins). */
+    private void evictUntilUnderLimit() {
+        for (int i = 0; i < 64 && sectionManager.terrainAreana.getUsedMB() > (max_geometry_memory - 100); i++) {
+            if (!renderPipeline.removeARegion()) {
+                break;
+            }
+        }
+    }
+
+    public int getAsyncBfsVisibilityCount() {
+        return asyncChunkTracker != null ? asyncChunkTracker.getLastVisibilityCount() : -1;
     }
 
     public void renderTranslucent() {
@@ -116,9 +137,7 @@ public class NvidiumWorldRenderer {
     public void renderFrameIris(Viewport viewport, ChunkRenderMatrices matrices, TerrainRenderPass pass, double x, double y, double z) {
         renderPipeline.renderFrameIris(viewport, matrices, pass, x, y, z);
 
-        if (sectionManager.terrainAreana.getUsedMB()>(max_geometry_memory-50)) {
-            renderPipeline.removeARegion();
-        }
+        evictUntilUnderLimit();
 
         if (Nvidium.SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER && (System.currentTimeMillis() - last_sample_time) > 60000) {
             last_sample_time = System.currentTimeMillis();

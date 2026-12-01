@@ -14,12 +14,9 @@ public class MixinViewport implements IViewportTest {
 
     @Shadow @Final private Frustum frustum;
 
-    public boolean isBoxVisible(int intX, int intY, int intZ, float size_x, float size_y, float size_z) {
-        float floatX = (float)(intX - this.transform.intX) - this.transform.fracX;
-        float floatY = (float)(intY - this.transform.intY) - this.transform.fracY;
-        float floatZ = (float)(intZ - this.transform.intZ) - this.transform.fracZ;
-        return this.frustum.testAab(floatX, floatY, floatZ, floatX + size_x, floatY + size_y, floatZ + size_z);
-    }
+    //NOTE (Sodium 0.5.13): do NOT declare isBoxVisible(int,int,int,float,float,float) here. Sodium now has a public
+    // method with that exact descriptor (centre + half extents); a same-descriptor mixin method silently overwrites it
+    // and corrupts Sodium's/Iris's own culling even with LeatherJacket disabled. Callers use Sodium's method directly.
 
     @Override
     public Object nvidium$getFrustum() {

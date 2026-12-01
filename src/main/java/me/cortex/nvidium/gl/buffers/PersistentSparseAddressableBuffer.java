@@ -23,6 +23,11 @@ public class PersistentSparseAddressableBuffer extends GlObject implements IDevi
     public final long addr;
     public final long size;
 
+    @Override
+    public long getSize() {
+        return this.size;
+    }
+
     //The reason the page size is now 1mb is cause the nv driver doesnt defrag the sparse allocations easily
     // meaning smaller pages result in more fragmented memory and not happy for the driver
     // 1mb seems to work well
@@ -45,8 +50,10 @@ public class PersistentSparseAddressableBuffer extends GlObject implements IDevi
     }
 
     private static void doCommit(int buffer, long offset, long size, boolean commit) {
-        GL21.glBindBuffer(GL15.GL_ARRAY_BUFFER, buffer);
+        //Through GlStateManager and back to 0, so buffer-binding trackers (Flywheel) stay in sync with GL
+        com.mojang.blaze3d.platform.GlStateManager._glBindBuffer(GL15.GL_ARRAY_BUFFER, buffer);
         ARBSparseBuffer.glBufferPageCommitmentARB(GL15.GL_ARRAY_BUFFER, offset, size, commit);
+        com.mojang.blaze3d.platform.GlStateManager._glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
     }
 
     private final Int2IntOpenHashMap allocationCount = new Int2IntOpenHashMap();

@@ -33,6 +33,9 @@ public class TranslucentTerrainRasterizer extends Phase {
         GL45C.glSamplerParameteri(blockSampler, GL45C.GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         GL45C.glSamplerParameteri(blockSampler, GL45C.GL_TEXTURE_MIN_LOD, 0);
         GL45C.glSamplerParameteri(blockSampler, GL45C.GL_TEXTURE_MAX_LOD, 4);
+        //Upstream d799bf5: never wrap the lightmap
+        GL45C.glSamplerParameteri(lightSampler, GL45C.GL_TEXTURE_WRAP_S, GL45C.GL_CLAMP_TO_EDGE);
+        GL45C.glSamplerParameteri(lightSampler, GL45C.GL_TEXTURE_WRAP_T, GL45C.GL_CLAMP_TO_EDGE);
     }
 
 
@@ -49,11 +52,9 @@ public class TranslucentTerrainRasterizer extends Phase {
         int blockId = MinecraftClient.getInstance().getTextureManager().getTexture(new Identifier("minecraft", "textures/atlas/blocks.png")).getGlId();
         int lightId = ((LightMapAccessor)MinecraftClient.getInstance().gameRenderer.getLightmapTextureManager()).getTexture().getGlId();
 
-        //GL45C.glBindTextureUnit(0, blockId);
-        //GL45C.glBindSampler(0, blockSampler);
-
-        //GL45C.glBindTextureUnit(1, lightId);
-        //GL45C.glBindSampler(1, lightSampler);
+        //Upstream d799bf5: bind our samplers like the opaque rasterizers (was: whatever sampling state the textures had)
+        GL45C.glBindSampler(0, blockSampler);
+        GL45C.glBindSampler(1, lightSampler);
         setTexture(blockId, 0);
         setTexture(lightId, 1);
 

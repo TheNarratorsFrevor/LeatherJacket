@@ -20,7 +20,6 @@ import org.jetbrains.annotations.Nullable;
 import java.util.*;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 
 import static java.lang.Thread.MAX_PRIORITY;
 
@@ -44,6 +43,7 @@ public class AsyncOcclusionTracker {
     private final float renderDistance;
     private volatile long iterationTimeMillis;
     private volatile boolean shouldUseOcclusionCulling = true;
+    private volatile int chunkVisibilityCount = 0;
 
     public AsyncOcclusionTracker(int renderDistance, Long2ReferenceMap<RenderSection> sections, World world, Map<ChunkUpdateType, ArrayDeque<RenderSection>> outputRebuildQueue) {
         this.occlusionCuller = new OcclusionCuller(sections, world);
@@ -69,7 +69,26 @@ public class AsyncOcclusionTracker {
             List<RenderSection> chunkUpdates = new ArrayList<>();
             List<RenderSection> blockEntitySections = new ArrayList<>();
             Set<Sprite> animatedSpriteSet = animateVisibleSpritesOnly?new HashSet<>():null;
-            final Consumer<RenderSection> visitor = section -> {
+            //Sodium 0.5.13: the visitor is called for every dequeued section; visible=false means it failed the
+            // render-distance/frustum test (the BFS does not continue through it). Like Sodium's VisibleChunkCollector,
+            // rebuilds are still collected for those, but after the visible ones so on-screen sections keep priority
+            // (upstream bcb8d24). Block entities / animated sprites are only collected for visible sections.
+            List<RenderSection> offscreenChunkUpdates = new ArrayList<>();
+            int[] visibleGeometryCounter = new int[1];
+            final OcclusionCuller.Visitor visitor = (section, visible) -> {
+                if (section.getPendingUpdate() != null && section.getBuildCancellationToken() == null) {
+                    if ((!((IRenderSectionExtension)section).isSubmittedRebuild()) && !((IRenderSectionExtension)section).isSeen()) {//If it is in submission queue or seen dont enqueue
+                        //Set that the section has been seen
+                        ((IRenderSectionExtension)section).isSeen(true);
+                        (visible ? chunkUpdates : offscreenChunkUpdates).add(section);
+                    }
+                }
+                if (!visible) {
+                    return;
+                }
+                if ((section.getFlags()&(1<<RenderSectionFlags.HAS_BLOCK_GEOMETRY))!=0) {
+                    visibleGeometryCounter[0]++;
+                }
                 if ((section.getFlags()&(1<<RenderSectionFlags.HAS_BLOCK_ENTITIES))!=0 &&
                         section.getPosition().isWithinDistance(viewport.getChunkCoord(),33)) {//32 rd max chunk distance
                     blockEntitySections.add(section);
@@ -79,13 +98,6 @@ public class AsyncOcclusionTracker {
                     var animatedSprites = section.getAnimatedSprites();
                     if (animatedSprites != null) {
                         animatedSpriteSet.addAll(List.of(animatedSprites));
-                    }
-                }
-                if (section.getPendingUpdate() != null && section.getBuildCancellationToken() == null) {
-                    if ((!((IRenderSectionExtension)section).isSubmittedRebuild()) && !((IRenderSectionExtension)section).isSeen()) {//If it is in submission queue or seen dont enqueue
-                        //Set that the section has been seen
-                        ((IRenderSectionExtension)section).isSeen(true);
-                        chunkUpdates.add(section);
                     }
                 }
             };
@@ -99,6 +111,7 @@ public class AsyncOcclusionTracker {
                 System.err.println("Error doing traversal");
                 e.printStackTrace();
             }
+            chunkUpdates.addAll(offscreenChunkUpdates);
 
             if (!chunkUpdates.isEmpty()) {
                 var previous = atomicBfsResult.getAndSet(chunkUpdates);
@@ -112,6 +125,7 @@ public class AsyncOcclusionTracker {
                     }
                 }
             }
+            this.chunkVisibilityCount = visibleGeometryCounter[0];
             blockEntitySectionsRef.set(blockEntitySections);
             visibleAnimatedSpritesRef.set(animatedSpriteSet==null?null:animatedSpriteSet.toArray(new Sprite[0]));
             iterationTimeMillis = System.currentTimeMillis() - startTime;
@@ -211,6 +225,11 @@ public class AsyncOcclusionTracker {
 
     public long getIterationTime() {
         return this.iterationTimeMillis;
+    }
+
+    /** Sections with block geometry the last BFS found visible (F3 "C:" count, upstream 0304b9a). */
+    public int getLastVisibilityCount() {
+        return this.chunkVisibilityCount;
     }
 
     public int[] getBuildQueueSizes() {

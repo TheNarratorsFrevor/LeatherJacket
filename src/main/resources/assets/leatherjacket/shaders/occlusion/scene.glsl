@@ -42,7 +42,8 @@ layout(std140, binding=0) uniform SceneData {
     //Need to basicly go in order of alignment
     //align(16)
     mat4 MVP;
-    ivec4 chunkPosition;//xyz = camera chunk; w = flags (main scene only, else 0): bit0 = no frustum/occlusion cull (Iris frustum.culling=false)
+    ivec4 chunkPosition;//xyz = camera chunk; w = flags (main scene only, else 0): bit0 = no frustum/occlusion cull (Iris frustum.culling=false),
+                        // bit1 = Sodium "block face culling" off (draw every facing bin); bits 2-31 reserved
     vec4 subchunkOffset;
     vec4 fogColour;
 
@@ -78,3 +79,8 @@ layout(std140, binding=0) uniform SceneData {
     //align(1)
     uint8_t frameId;
 };
+
+//Sodium's "block face culling" option (scene flags bit1 set = option off)
+bool useBlockFaceCulling() {
+    return (chunkPosition.w & 2) == 0;
+}

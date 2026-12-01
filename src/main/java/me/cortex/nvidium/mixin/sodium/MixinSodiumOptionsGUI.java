@@ -1,14 +1,8 @@
 package me.cortex.nvidium.mixin.sodium;
 
-import me.cortex.nvidium.NvidiumWorldRenderer;
 import me.cortex.nvidium.config.ConfigGuiBuilder;
-import me.cortex.nvidium.sodiumCompat.INvidiumWorldRendererGetter;
-import me.cortex.nvidium.sodiumCompat.NvidiumOptionFlags;
 import me.jellysquid.mods.sodium.client.gui.SodiumOptionsGUI;
 import me.jellysquid.mods.sodium.client.gui.options.*;
-import me.jellysquid.mods.sodium.client.gui.options.storage.OptionStorage;
-import me.jellysquid.mods.sodium.client.render.SodiumWorldRenderer;
-import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.Screen;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -16,7 +10,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 
 import java.util.*;
 
@@ -29,21 +22,7 @@ public class MixinSodiumOptionsGUI {
         ConfigGuiBuilder.addNvidiumGui(pages);
     }
 
-    @Inject(method = "applyChanges", at = @At("RETURN"), locals = LocalCapture.CAPTURE_FAILSOFT)
-    private void applyShaderReload(CallbackInfo ci, HashSet<OptionStorage<?>> dirtyStorages, EnumSet<OptionFlag> flags, MinecraftClient client) {
-        //Only rebuild shaders when an applied option asks for it (rebuilding every Iris terrain program on every
-        // apply makes unrelated option changes stall). A null flag (option-flag mixin failed) keeps the old behaviour.
-        OptionFlag shaderReload = NvidiumOptionFlags.REQUIRES_SHADER_RELOAD;
-        if (shaderReload != null && flags != null && !flags.contains(shaderReload)) {
-            return;
-        }
-        if (client.world != null) {
-            SodiumWorldRenderer swr = SodiumWorldRenderer.instanceNullable();
-            if (swr != null) {
-                NvidiumWorldRenderer pipeline = ((INvidiumWorldRendererGetter)((SodiumWorldRendererAccessor)swr).getRenderSectionManager()).getRenderer();
-                if (pipeline != null)
-                    pipeline.reloadShaders();
-            }
-        }
-    }
+    //No applyChanges hook: shader reloads for REQUIRES_SHADER_RELOAD options are triggered by NvidiumConfigStore.save(),
+    // which both Sodium's screen and Reese's Sodium Options' replacement screen call (the latter never runs
+    // SodiumOptionsGUI.applyChanges). Hooking both would rebuild the programs twice.
 }

@@ -17,6 +17,7 @@ import me.cortex.nvidium.util.DownloadTaskStream;
 import me.cortex.nvidium.util.NvProfiler;
 import me.cortex.nvidium.util.TickableManager;
 import me.cortex.nvidium.util.UploadingBufferStream;
+import me.jellysquid.mods.sodium.client.SodiumClientMod;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
@@ -271,8 +272,11 @@ public class RenderPipeline {
                     .translate(delta)//Translate the subchunk position
                     .getToAddress(addr);
             addr += 4*4*4;
-            //Chunk the camera is in; w = flags (bit0: Iris pack disabled frustum culling, see occlusion/scene.glsl)
-            new Vector4i(chunkPos.x, chunkPos.y, chunkPos.z, iris && irisNoFrustumCull() ? 1 : 0).getToAddress(addr);
+            //Chunk the camera is in; w = flags (see occlusion/scene.glsl): bit0 Iris pack disabled frustum culling,
+            // bit1 Sodium's "block face culling" option is off (upstream 94508e3)
+            int sceneFlags = (iris && irisNoFrustumCull() ? 1 : 0)
+                    | (SodiumClientMod.options().performance.useBlockFaceCulling ? 0 : 2);
+            new Vector4i(chunkPos.x, chunkPos.y, chunkPos.z, sceneFlags).getToAddress(addr);
             addr += 16;
             new Vector4f(delta,0).getToAddress(addr);//Subchunk offset (note, delta is already negated)
             addr += 16;
@@ -460,6 +464,11 @@ public class RenderPipeline {
         glDisableClientState(GL_DRAW_INDIRECT_UNIFIED_NV);
         glDepthFunc(GL11C.GL_LEQUAL);
         glDisable(GL_DEPTH_TEST);
+        if (!iris) {
+            //Vanilla path: LJ binds its programs raw; leave program 0 through GlStateManager so state trackers
+            // (Flywheel/Colorwheel, vanilla) agree with the real GL state. The Iris path restores its snapshot instead.
+            GlStateManager._glUseProgram(0);
+        }
 
         } finally {
             if (iris) {
@@ -518,13 +527,15 @@ public class RenderPipeline {
     }
 
     //TODO: refactor out of the render pipeline along with regionVisibilityTracking and removeRegion and statistics
-    public void removeARegion() {
+    /** Evicts the least-seen region; false if no region is eligible yet. */
+    public boolean removeARegion() {
         int id = regionVisibilityTracking.findMostLikelyLeastSeenRegion(sectionManager.getRegionManager().maxRegionIndex());
         if (id < 0) {
             //No region has enough visibility history yet (e.g. right after joining/teleporting); try again next frame
-            return;
+            return false;
         }
         removeRegion(id);
+        return true;
     }
 
     /*
@@ -574,6 +585,7 @@ public class RenderPipeline {
         glDisableClientState(GL_VERTEX_ATTRIB_ARRAY_UNIFIED_NV);
         glDisableClientState(GL_ELEMENT_ARRAY_UNIFIED_NV);
         glDisableClientState(GL_DRAW_INDIRECT_UNIFIED_NV);
+        GlStateManager._glUseProgram(0);//see renderFrame0
     }
 
     /**

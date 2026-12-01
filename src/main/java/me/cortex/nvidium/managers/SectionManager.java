@@ -3,10 +3,12 @@ package me.cortex.nvidium.managers;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import me.cortex.nvidium.Nvidium;
 import me.cortex.nvidium.NvidiumWorldRenderer;
 import me.cortex.nvidium.gl.RenderDevice;
 import me.cortex.nvidium.sodiumCompat.IRepackagedResult;
 import me.cortex.nvidium.util.BufferArena;
+import me.cortex.nvidium.util.SegmentedManager;
 import me.cortex.nvidium.util.UploadingBufferStream;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
@@ -30,6 +32,7 @@ public class SectionManager {
     private final RenderDevice device;
 
     private final LongSet hiddenSectionKeys = new LongOpenHashSet();
+    private boolean loggedOutOfMemory;
 
     /** Opt-in shadow light-reach cull only (null otherwise): told when resident geometry disappears without a Sodium
      *  rebuild (region eviction, hide bit), so light may pass where Sodium's connectivity still says opaque. */
@@ -59,12 +62,6 @@ public class SectionManager {
             return;
         }
 
-        //Get the section id or allocate a new instance for it
-        int sectionIdx = this.section2id.computeIfAbsent(
-                sectionKey,
-                key -> this.regionManager.allocateSection(ChunkSectionPos.unpackX(key), ChunkSectionPos.unpackY(key), ChunkSectionPos.unpackZ(key))
-        );
-
         int terrainAddress;
         {
             //Attempt to reuse the same memory
@@ -78,11 +75,27 @@ public class SectionManager {
                 terrainAddress = this.terrainAreana.allocQuads(output.quads());
             }
 
+            //Upstream 0304b9a: terrain arena full (fixed-size fallback buffer) -> drop the section instead of corrupting
+            if (terrainAddress == (int) SegmentedManager.SIZE_LIMIT) {
+                if (!loggedOutOfMemory) {
+                    loggedOutOfMemory = true;
+                    Nvidium.LOGGER.error("LeatherJacket terrain arena is out of memory, some sections will not render (lower the render distance or raise the geometry memory limit)");
+                }
+                deleteSection(sectionKey);
+                return;
+            }
+
             this.section2terrain.put(sectionKey, terrainAddress);
 
             long geometryUpload = terrainAreana.upload(uploadStream, terrainAddress);
             MemoryUtil.memCopy(MemoryUtil.memAddress(output.geometry().getDirectBuffer()), geometryUpload, output.geometry().getLength());
         }
+
+        //Get the section id or allocate a new instance for it (after the terrain, so a failed allocation leaves no id)
+        int sectionIdx = this.section2id.computeIfAbsent(
+                sectionKey,
+                key -> this.regionManager.allocateSection(ChunkSectionPos.unpackX(key), ChunkSectionPos.unpackY(key), ChunkSectionPos.unpackZ(key))
+        );
 
         long metadata = regionManager.setSectionData(sectionIdx);
         boolean hideSectionBitSet = this.hiddenSectionKeys.contains(sectionKey);
@@ -141,8 +154,11 @@ public class SectionManager {
 
     private void deleteSection(long sectionKey) {
         int sectionIdx = this.section2id.remove(sectionKey);
+        int terrain = this.section2terrain.remove(sectionKey);
+        if (terrain != -1) {
+            this.terrainAreana.free(terrain);
+        }
         if (sectionIdx != -1) {
-            this.terrainAreana.free(this.section2terrain.remove(sectionKey));
             //Clear the segment
             this.regionManager.removeSection(sectionIdx);
         }

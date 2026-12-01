@@ -3,6 +3,7 @@ package me.cortex.nvidium;
 import me.cortex.nvidium.config.NvidiumConfig;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.Util;
 import org.lwjgl.opengl.GL;
 import org.slf4j.Logger;
@@ -16,6 +17,9 @@ public class Nvidium {
     public static boolean IS_DEBUG = System.getProperty("nvidium.isDebug", "false").equals("TRUE");
     public static boolean SUPPORTS_PERSISTENT_SPARSE_ADDRESSABLE_BUFFER = true;
     public static boolean FORCE_DISABLE = false;
+    /** Set once when LeatherJacket must stay off until restart (vanilla-path format loss, renderer creation failure). */
+    public static volatile String SESSION_DISABLE_REASON = null;
+    private static volatile boolean reloadQueued = false;
 
     public static NvidiumConfig config = NvidiumConfig.loadOrCreate();
 
@@ -56,6 +60,33 @@ public class Nvidium {
         IS_ENABLED = IS_COMPATIBLE;
     }
 
+
+    /**
+     * Queues WorldRenderer.reload() for the next MinecraftClient.runTasks() (never inline: callers may be mid-frame or
+     * inside the RenderSectionManager constructor). Coalesces repeated requests.
+     */
+    public static void scheduleWorldRendererReload() {
+        if (reloadQueued) {
+            return;
+        }
+        reloadQueued = true;
+        try {
+            MinecraftClient mc = MinecraftClient.getInstance();
+            mc.send(() -> {
+                reloadQueued = false;
+                try {
+                    if (mc.worldRenderer != null) {
+                        mc.worldRenderer.reload();
+                    }
+                } catch (Throwable t) {
+                    LOGGER.error("LeatherJacket: deferred world renderer reload failed", t);
+                }
+            });
+        } catch (Throwable t) {
+            reloadQueued = false;
+            LOGGER.error("LeatherJacket: failed to schedule a world renderer reload", t);
+        }
+    }
 
     public static void setupGLDebugCallback() {
 

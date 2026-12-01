@@ -9,6 +9,8 @@
     "minecraft.MixinMinecraftClient",
     "minecraft.MixinWindow",
     "minecraft.MixinWorldRenderer",
+    "sodium.ChunkBuildBuffersAccessor",
+    "sodium.ChunkBuilderAccessor",
     "sodium.MixinChunkBuilder",
     "sodium.MixinChunkBuilderMeshingTask",
     "sodium.MixinChunkBuildOutput",

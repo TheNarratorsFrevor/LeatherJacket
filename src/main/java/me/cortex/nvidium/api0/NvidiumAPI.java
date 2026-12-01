@@ -17,8 +17,8 @@ public class NvidiumAPI {
      * @param z sectionZ pos
      */
     public void hideSection(int x, int y, int z) {
-        if (Nvidium.IS_ENABLED) {
-            var renderer = ((INvidiumWorldRendererGetter) SodiumWorldRenderer.instance()).getRenderer();
+        var renderer = currentRenderer();
+        if (renderer != null) {
             renderer.getSectionManager().setHideBit(x, y, z, true);
         }
     }
@@ -30,11 +30,21 @@ public class NvidiumAPI {
      * @param z sectionZ pos
      */
     public void showSection(int x, int y, int z) {
-        if (Nvidium.IS_ENABLED) {
-            var renderer = ((INvidiumWorldRendererGetter) SodiumWorldRenderer.instance()).getRenderer();
+        var renderer = currentRenderer();
+        if (renderer != null) {
             renderer.getSectionManager().setHideBit(x, y, z, false);
         }
     }
 
-
+    //Upstream 4893dc9: no world / LJ disabled or blacklisted -> no renderer, the call is a no-op
+    private static me.cortex.nvidium.NvidiumWorldRenderer currentRenderer() {
+        if (!Nvidium.IS_ENABLED) {
+            return null;
+        }
+        var swr = SodiumWorldRenderer.instanceNullable();
+        if (swr == null) {
+            return null;
+        }
+        return ((INvidiumWorldRendererGetter) swr).getRenderer();
+    }
 }

@@ -12,6 +12,11 @@ public class PersistentClientMappedBuffer extends GlObject implements IClientMap
     public final long addr;
     public final long size;
 
+    @Override
+    public long getSize() {
+        return this.size;
+    }
+
     public PersistentClientMappedBuffer(long size) {
         super(glCreateBuffers());
         this.size = size;

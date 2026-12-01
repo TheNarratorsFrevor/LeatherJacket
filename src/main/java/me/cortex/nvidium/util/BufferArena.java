@@ -25,14 +25,21 @@ public class BufferArena {
             buffer = device.createSparseBuffer(80000000000L);//Create a 80gb buffer
         } else {
             buffer = device.createDeviceOnlyMappedBuffer(memory);
+            //Upstream 0304b9a: the fallback buffer is fixed size, never hand out quads past its end
+            this.segments.setLimit(memory/(4L*this.vertexFormatSize));
         }
         //Reserve index 0
         this.allocQuads(1);
     }
 
+    /** Returns the quad address, or {@code (int) SegmentedManager.SIZE_LIMIT} (-1) when the arena is full. */
     public int allocQuads(int quadCount) {
+        long a = segments.alloc(quadCount);
+        if (a == SegmentedManager.SIZE_LIMIT) {
+            return (int) SegmentedManager.SIZE_LIMIT;
+        }
         totalQuads += quadCount;
-        int addr = (int) segments.alloc(quadCount);
+        int addr = (int) a;
         if (buffer instanceof PersistentSparseAddressableBuffer psab) {
             psab.ensureAllocated(Integer.toUnsignedLong(addr) * 4L * vertexFormatSize, quadCount * 4L * vertexFormatSize);
         }

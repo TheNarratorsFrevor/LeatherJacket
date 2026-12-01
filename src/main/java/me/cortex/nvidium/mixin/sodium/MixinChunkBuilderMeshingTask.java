@@ -1,6 +1,7 @@
 package me.cortex.nvidium.mixin.sodium;
 
 import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.iris.IrisMode;
 import me.cortex.nvidium.sodiumCompat.IRepackagedResult;
 import me.cortex.nvidium.sodiumCompat.SodiumResultCompatibility;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
@@ -18,8 +19,21 @@ public class MixinChunkBuilderMeshingTask {
     private void repackageResults(ChunkBuildContext buildContext, CancellationToken cancellationToken, CallbackInfoReturnable<ChunkBuildOutput> cir) {
         if (Nvidium.IS_ENABLED) {
             var result = cir.getReturnValue();
-            if (result != null) {
+            if (result == null) {
+                return;
+            }
+            //Never throw from a builder thread: a format mismatch or repack failure is reported to the render thread,
+            // which falls back to plain Sodium(+Iris) (MixinRenderSectionManager#nvidium$handleBuildFailure)
+            try {
+                String problem = SodiumResultCompatibility.checkVertexType(
+                        ((ChunkBuildBuffersAccessor) buildContext.buffers).nvidium$getVertexType(), IrisMode.extendedFormat);
+                if (problem != null) {
+                    SodiumResultCompatibility.reportBuildFailure(problem, null);
+                    return;
+                }
                 ((IRepackagedResult) result).set(SodiumResultCompatibility.repackage(result));
+            } catch (Throwable t) {
+                SodiumResultCompatibility.reportBuildFailure("repacking section " + result.render + " failed: " + t, t);
             }
 
             //TODO: here, delete the old sodium data to save on memory

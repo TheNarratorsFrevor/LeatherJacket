@@ -11,6 +11,11 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
 
 public class DeviceOnlyMappedBuffer extends GlObject implements IDeviceMappedBuffer {
     public final long size;
+
+    @Override
+    public long getSize() {
+        return this.size;
+    }
     public final long addr;
     public DeviceOnlyMappedBuffer(long size) {//TODO: Make the access flag be specified so more optimization go brr
         super(glCreateBuffers());
@@ -28,6 +33,8 @@ public class DeviceOnlyMappedBuffer extends GlObject implements IDeviceMappedBuf
     @Override
     public void delete() {
         super.free0();
+        //Upstream 21c9119: drop residency before deleting (driver leak/crash otherwise)
+        glMakeNamedBufferNonResidentNV(id);
         glDeleteBuffers(id);
     }
 

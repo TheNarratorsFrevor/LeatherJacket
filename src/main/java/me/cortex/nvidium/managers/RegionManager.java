@@ -4,7 +4,6 @@ package me.cortex.nvidium.managers;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import me.cortex.nvidium.gl.RenderDevice;
 import me.cortex.nvidium.gl.buffers.IDeviceMappedBuffer;
-import me.cortex.nvidium.sodiumCompat.IViewportTest;
 import me.cortex.nvidium.util.IdProvider;
 import me.cortex.nvidium.util.UploadingBufferStream;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
@@ -258,7 +257,8 @@ public class RegionManager {
             return false;
         } else {
             //FIXME: should make it use the region data so that the frustum bounds check is more accurate
-            return ((IViewportTest)(Object)frustum).isBoxVisible(region.rx<<7,region.ry<<6, region.rz<<7, 1<<7, 1<<6, 1<<7);
+            //Sodium 0.5.13 Viewport.isBoxVisible takes the box centre + half extents (region = 128x64x128 blocks)
+            return frustum.isBoxVisible((region.rx<<7)+64, (region.ry<<6)+32, (region.rz<<7)+64, 64f, 32f, 64f);
         }
     }
 

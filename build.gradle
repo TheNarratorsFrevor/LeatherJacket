@@ -56,14 +56,14 @@ dependencies {
     modImplementation("net.fabricmc.fabric-api:fabric-rendering-data-attachment-v1:0.3.37+92a0d36777")
     modImplementation(fabricApi.module("fabric-resource-loader-v0", project.fabric_version))
 
-    modImplementation "maven.modrinth:sodium:mc1.20.1-0.5.3"
+    modImplementation "maven.modrinth:sodium:mc1.20.1-0.5.13-fabric"
 
     //modImplementation "maven.modrinth:c2me-fabric:0.2.0+alpha.10.49+1.19.4"
     //modImplementation "maven.modrinth:chunks-fade-in:v1.0.3-1.19.4"
     //modImplementation "maven.modrinth:immersiveportals:v2.7.3-mc1.19.4"
-    modCompileOnly "maven.modrinth:iris:1.6.11+1.20.1"
+    modCompileOnly "maven.modrinth:iris:1.7.6+1.20.1"
     // Iris bundles these (JiJ) at runtime; the Iris-mode mesh shader converter compiles against the same versions.
-    compileOnly("io.github.douira:glsl-transformer:2.0.0-pre13") { transitive = false }
-    compileOnly("org.antlr:antlr4-runtime:4.11.1") { transitive = false }
+    compileOnly("io.github.douira:glsl-transformer:2.0.1") { transitive = false }
+    compileOnly("org.antlr:antlr4-runtime:4.13.1") { transitive = false }
 }
 

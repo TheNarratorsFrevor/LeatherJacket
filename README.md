@@ -13,9 +13,11 @@ In my testing 0.2.5 got around 160 fps with shaders, against 110 on plain Iris +
 ## Requirements
 
 - Minecraft 1.20.1 (Fabric)
-- Sodium 0.5.3
-- Iris 1.6.11 (optional)
+- Sodium 0.5.13 (`mc1.20.1-0.5.13`). Older Sodium builds are not supported by this branch.
+- Iris 1.7.6 (optional). Older Iris is refused at load time; an Iris build with a different chunk vertex layout turns shader mode off and falls back to Iris + Sodium.
 - NVIDIA GTX 16xx / RTX 20xx or newer
+
+Do not run Nvidium itself alongside (LeatherJacket provides `nvidium`).
 
 ## Notes
 
@@ -24,6 +26,10 @@ In my testing 0.2.5 got around 160 fps with shaders, against 110 on plain Iris +
 - Translucent sorting is per section, not per quad, when a shaderpack is on.
 - With shaders on, region keep distance is locked to vanilla. Packs break with terrain past the far plane.
 - Launch with `-Dnvidium.isDebug=TRUE` and failed shader conversions get dumped to `leatherjacket-debug/`.
+- Sodium's "Block Face Culling" option is respected (off = all faces drawn).
+- If something unexpected happens (unsupported vertex format, a failed renderer start), LeatherJacket logs it once and hands rendering back to Sodium instead of crashing.
+- Sodium Extra's fog options still apply. Its "fog occlusion" does nothing while LeatherJacket's async culling is on.
+- With mods that raise the render distance cap (c2me), very high distances are limited by VRAM; LeatherJacket evicts the least-seen regions when the geometry budget is reached.
 
 ## Shader Perf options
 

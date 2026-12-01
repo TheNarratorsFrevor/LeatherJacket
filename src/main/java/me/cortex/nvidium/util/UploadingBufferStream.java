@@ -1,5 +1,7 @@
 package me.cortex.nvidium.util;
 
+import me.cortex.nvidium.Nvidium;
+
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
@@ -42,8 +44,16 @@ public class UploadingBufferStream {
     private long caddr = -1;
     private long offset = 0;
     public long upload(Buffer buffer, long destOffset, long size) {
-        if (size > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException();
+        //Upstream a4df472 bounds checks, but log once and hand back a scratch area instead of throwing on the render
+        // thread: the caller's write lands nowhere and no copy is queued.
+        long targetSize = buffer.getSize();
+        if (size <= 0 || size > Integer.MAX_VALUE || destOffset < 0 || (targetSize >= 0 && destOffset + size > targetSize)) {
+            if (size != 0 && !loggedBadUpload) {
+                loggedBadUpload = true;
+                Nvidium.LOGGER.error("LeatherJacket: skipped an out-of-bounds GPU upload (offset " + destOffset + ", size " + size
+                        + ", buffer " + targetSize + " B)", new Throwable());
+            }
+            return scratch(size);
         }
 
         long addr;
@@ -59,7 +69,13 @@ public class UploadingBufferStream {
                     this.caddr = this.allocationArena.alloc((int) size);
                 }
                 if (this.caddr == SIZE_LIMIT) {
-                    throw new IllegalStateException("Could not allocate memory segment big enough for upload even after force flush");
+                    this.caddr = -1;
+                    this.offset = 0;
+                    if (!loggedBadUpload) {
+                        loggedBadUpload = true;
+                        Nvidium.LOGGER.error("LeatherJacket: could not fit a " + size + " B GPU upload in the upload stream even after a forced flush, skipped it");
+                    }
+                    return scratch(size);
                 }
             }
             this.flushList.add(this.caddr);
@@ -70,8 +86,8 @@ public class UploadingBufferStream {
             this.offset += size;
         }
 
-        if (this.caddr + size > this.uploadBuffer.size) {
-            throw new IllegalStateException();
+        if (addr + size > this.uploadBuffer.size) {
+            throw new IllegalStateException("upload stream overrun");
         }
 
         this.uploadList.add(new UploadData(buffer, addr, destOffset, size));
@@ -131,7 +147,26 @@ public class UploadingBufferStream {
         }
     }
 
+    private boolean loggedBadUpload;
+    private long scratchAddr;
+    private long scratchSize;
+
+    private long scratch(long size) {
+        long need = Math.max(16, Math.min(size, Integer.MAX_VALUE));
+        if (need > scratchSize) {
+            if (scratchAddr != 0) org.lwjgl.system.MemoryUtil.nmemFree(scratchAddr);
+            scratchAddr = org.lwjgl.system.MemoryUtil.nmemAlloc(need);
+            scratchSize = need;
+        }
+        return scratchAddr;
+    }
+
     public void delete() {
+        if (scratchAddr != 0) {
+            org.lwjgl.system.MemoryUtil.nmemFree(scratchAddr);
+            scratchAddr = 0;
+            scratchSize = 0;
+        }
         TickableManager.remove(this);
         this.uploadBuffer.delete();
         this.frames.forEach(frame->frame.fence.free());

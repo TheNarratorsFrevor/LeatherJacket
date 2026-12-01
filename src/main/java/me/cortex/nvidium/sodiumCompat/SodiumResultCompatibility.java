@@ -7,6 +7,7 @@ import me.cortex.nvidium.iris.IrisMode;
 import me.jellysquid.mods.sodium.client.model.quad.properties.ModelQuadFacing;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkVertexType;
 import me.jellysquid.mods.sodium.client.util.NativeBuffer;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.math.Vec3d;
@@ -16,11 +17,71 @@ import org.lwjgl.system.MemoryUtil;
 
 public class SodiumResultCompatibility {
 
+    /**
+     * Per-build format guard (port-plan I5): null if the chunk builder's vertex type is the one the current mode
+     * consumes, else a reason. Vanilla path: exactly {@link LjCompactChunkVertex#INSTANCE}. Iris path: Iris's XHFP
+     * stride ({@link XhfpRepacker#SRC_STRIDE}); the Iris version/layout gate itself is enforced at init by IrisCompat.
+     */
+    public static String checkVertexType(ChunkVertexType type, boolean extendedFormat) {
+        if (type == null) {
+            return "chunk builder has no vertex type";
+        }
+        if (extendedFormat) {
+            int stride;
+            try {
+                stride = type.getVertexFormat().getStride();
+            } catch (Throwable t) {
+                return "could not read the stride of chunk vertex type " + type + ": " + t;
+            }
+            if (stride != XhfpRepacker.SRC_STRIDE) {
+                return "Iris mode expects Iris's " + XhfpRepacker.SRC_STRIDE + " B XHFP chunk vertices but the chunk builder uses "
+                        + type.getClass().getName() + " (" + stride + " B)";
+            }
+            return null;
+        }
+        if (type != LjCompactChunkVertex.INSTANCE) {
+            return "the chunk builder does not use LeatherJacket's vertex format (got " + type.getClass().getName() + ")";
+        }
+        return null;
+    }
+
+    private static volatile String buildFailure;
+    private static volatile Throwable buildFailureCause;
+
+    /** Builder threads: record the first failure (log once); the render thread picks it up via {@link #takeBuildFailure}. */
+    public static void reportBuildFailure(String reason, Throwable cause) {
+        synchronized (SodiumResultCompatibility.class) {
+            if (buildFailure != null) {
+                return;
+            }
+            buildFailureCause = cause;
+            buildFailure = reason;
+        }
+        Nvidium.LOGGER.error("LeatherJacket: chunk geometry could not be repacked, falling back: " + reason, cause);
+    }
+
+    /** Render thread: the pending failure reason (once), or null. */
+    public static String takeBuildFailure() {
+        if (buildFailure == null) {
+            return null;
+        }
+        synchronized (SodiumResultCompatibility.class) {
+            String r = buildFailure;
+            buildFailure = null;
+            return r;
+        }
+    }
+
+    public static Throwable lastBuildFailureCause() {
+        return buildFailureCause;
+    }
+
     public static RepackagedSectionOutput repackage(ChunkBuildOutput result) {
         if (IrisMode.extendedFormat) {
             return repackageXhfp(result, IrisMode.separateAo);
         }
-        int formatSize = 16;
+        int formatSize = LjCompactChunkVertex.STRIDE;
+        validateVanillaMeshes(result, formatSize);
         int geometryBytes = result.meshes.values().stream().mapToInt(a->a.getVertexData().getLength()).sum();
         var output = new NativeBuffer(geometryBytes);
         var offsets = new short[8];
@@ -56,9 +117,34 @@ public class SodiumResultCompatibility {
     }
 
 
+    /** Vanilla path: every consumed mesh must be whole 16 B quads whose ranges lie in its buffer. */
+    private static void validateVanillaMeshes(ChunkBuildOutput result, int formatSize) {
+        for (var entry : result.meshes.entrySet()) {
+            var mesh = entry.getValue();
+            if (mesh == null) continue;
+            long bytes = mesh.getVertexData().getLength();
+            long vertices = 0;
+            var ranges = mesh.getVertexRanges();
+            for (int i = 0; i < ranges.length; i++) {
+                var part = ranges[i];
+                if (part == null) continue;
+                if (i >= 7 || part.vertexCount() < 0 || part.vertexStart() < 0 || (part.vertexCount() & 3) != 0
+                        || ((long) part.vertexStart() + part.vertexCount()) * formatSize > bytes) {
+                    throw new IllegalStateException("invalid vertex range in chunk mesh (pass " + entry.getKey() + ", facing " + i
+                            + ", start " + part.vertexStart() + ", count " + part.vertexCount() + ", buffer " + bytes + " B)");
+                }
+                vertices += part.vertexCount();
+            }
+            if (vertices * formatSize != bytes) {
+                throw new IllegalStateException("chunk mesh (pass " + entry.getKey() + ") has " + bytes + " B for " + vertices
+                        + " vertices, expected " + formatSize + " B/vertex (LeatherJacket vertex format)");
+            }
+        }
+    }
+
     private static void copyQuad(long from, long too) {
-        //Quads are 64 bytes big
-        for (long i = 0; i < 64; i+=8) {
+        //Quads are 64 bytes big (LjCompactChunkVertex.QUAD_STRIDE)
+        for (long i = 0; i < LjCompactChunkVertex.QUAD_STRIDE; i+=8) {
             MemoryUtil.memPutLong(too + i, MemoryUtil.memGetLong(from + i));
         }
     }

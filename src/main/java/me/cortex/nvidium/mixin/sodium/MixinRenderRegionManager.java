@@ -26,7 +26,7 @@ public abstract class MixinRenderRegionManager implements INvidiumWorldRendererS
 
     @Redirect(method = "uploadMeshes(Lme/jellysquid/mods/sodium/client/gl/device/CommandList;Ljava/util/Collection;)V", at = @At(value = "INVOKE", target = "Lme/jellysquid/mods/sodium/client/render/chunk/region/RenderRegionManager;uploadMeshes(Lme/jellysquid/mods/sodium/client/gl/device/CommandList;Lme/jellysquid/mods/sodium/client/render/chunk/region/RenderRegion;Ljava/util/Collection;)V"))
     private void redirectUpload(RenderRegionManager instance, CommandList cmdList, RenderRegion pass, Collection<ChunkBuildOutput> uploadQueue) {
-        if (Nvidium.IS_ENABLED) {
+        if (Nvidium.IS_ENABLED && renderer != null) {
             uploadQueue.forEach(renderer::uploadBuildResult);
         } else {
             uploadMeshes(cmdList, pass, uploadQueue);
