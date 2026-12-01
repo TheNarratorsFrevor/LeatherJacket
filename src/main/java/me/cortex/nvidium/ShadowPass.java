@@ -591,7 +591,8 @@ final class ShadowPass {
      * Why the light-reach cull cannot run for this build, null if it may. Its correctness needs every section inside
      * the domain that Iris draws to be drawn by us (known Iris frustum kinds only), the light-facing faces to be drawn
      * (light-face cull stores back faces, which culled sections would provide), parallel light rays (orthographic
-     * shadow projection), and no pack that writes images/voxels from the shadow pass (voxelization guard).
+     * shadow projection), no pack that writes images/voxels from the shadow pass (voxelization guard), and no pack that
+     * moves shadow terrain by a position-dependent amount (world curvature, {@code IrisTerrainPrograms.shadowDisplacement}).
      */
     private static String lightReachBlocker(String guard, int kind, int flags, ChunkRenderMatrices crm) {
         if (guard != null) return "voxelization guard";
@@ -601,6 +602,10 @@ final class ShadowPass {
         if ((flags & FLAG_LIGHT_FACE_CULL) != 0) return "light-face cull is on";
         Matrix4fc p = crm.projection();
         if (p.m03() != 0.0f || p.m13() != 0.0f || p.m23() != 0.0f || p.m33() != 1.0f) return "perspective shadow projection";
+        //The solver traces straight rays through undisplaced block positions: a pack that moves shadow terrain by a
+        //position-dependent amount (BSL WORLD_CURVATURE) can light a section the solver proved dark
+        String disp = me.cortex.nvidium.iris.IrisTerrainPrograms.currentShadowDisplacement();
+        if (disp != null) return disp;
         return null;
     }
 

@@ -483,20 +483,7 @@ public class IrisTerrainPrograms {
                     }
                     why = voxel;
                     if (why == null) {
-                        String[][] stages = {
-                                {"shadow vertex", opt(stp.getShadowVertexShaderSource())},
-                                {"shadow geometry", opt(stp.getShadowGeometryShaderSource())},
-                        };
-                        for (String[] st : stages) {
-                            if (st[1] == null) continue;
-                            var d = SHADOW_DISPLACEMENT.matcher(st[1]);
-                            if (d.find()) {
-                                String g = d.group().trim();
-                                if (g.length() > 60) g = g.substring(0, 60) + "...";
-                                why = "the " + st[0] + " shader displaces terrain, e.g. world curvature ('" + g + "')";
-                                break;
-                            }
-                        }
+                        why = shadowDisplacement();
                     }
                 }
             } catch (Throwable t) {
@@ -509,6 +496,55 @@ public class IrisTerrainPrograms {
             }
         }
         return shadowSideEffect;
+    }
+
+    private String shadowDisplacement;
+    private boolean shadowDisplacementResolved;
+
+    /**
+     * null if the pack's shadow vertex/geometry stages do not visibly move terrain by a position-dependent amount, else a
+     * short reason (world curvature, e.g. BSL WORLD_CURVATURE: y -= dot(xz, xz) / size). Both shadow occlusion and the
+     * light-reach cull reason about undisplaced block positions, so a match disables both. Scanned once per pipeline;
+     * a read failure counts as a match (conservative). Never throws.
+     */
+    public String shadowDisplacement() {
+        if (!shadowDisplacementResolved) {
+            String why = null;
+            try {
+                String[][] stages = {
+                        {"shadow vertex", opt(stp.getShadowVertexShaderSource())},
+                        {"shadow geometry", opt(stp.getShadowGeometryShaderSource())},
+                };
+                for (String[] st : stages) {
+                    if (st[1] == null) continue;
+                    var d = SHADOW_DISPLACEMENT.matcher(st[1]);
+                    if (d.find()) {
+                        String g = d.group().trim();
+                        if (g.length() > 60) g = g.substring(0, 60) + "...";
+                        why = "the " + st[0] + " shader displaces terrain, e.g. world curvature ('" + g + "')";
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                why = "could not read the pack's shadow shader sources (" + t + ")";
+            }
+            shadowDisplacement = why;
+            shadowDisplacementResolved = true;
+        }
+        return shadowDisplacement;
+    }
+
+    /**
+     * {@link #shadowDisplacement()} of the currently cached programs; "no Iris terrain programs" if none (conservative:
+     * callers treat any non-null value as "do not cull"). Never throws.
+     */
+    public static String currentShadowDisplacement() {
+        IrisTerrainPrograms p = cached;
+        try {
+            return p == null ? "no Iris terrain programs" : p.shadowDisplacement();
+        } catch (Throwable t) {
+            return "could not read the pack's shadow shader sources";
+        }
     }
 
     /** {@link #shadowOcclusionBlocker()} of the currently cached programs; "no Iris terrain programs" if none. */

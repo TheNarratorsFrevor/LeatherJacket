@@ -213,7 +213,7 @@ the Iris-patched shadow VS/GS/cutout FS/FS. `ShadowPass` additionally treats the
 voxelizing. While it fires, the EFFECTIVE flags drop `ShadowPass.VOXEL_GUARDED_FLAGS` = XY clip, light-face cull, distance cap,
 occlusion (offset 144 keeps the main pointer, `setOcclusionValid(true)` is refused) and light-reach (bit7); the CPU region
 tests follow the effective flags; the user's config is never written. Bit0 (Iris parity) and bit6 stay.
-`shadowOcclusionBlocker()` = no shadow programs ?: `shadowWritesImages()` ?: world-curvature scan (one detector).
+`shadowOcclusionBlocker()` = no shadow programs ?: `shadowWritesImages()` ?: `shadowDisplacement()` (world-curvature scan of the shadow VS/GS, one detector; the light-reach cull also refuses on it).
 Visible: F3 `LJ shadow voxel guard: forced off <xy cap face occlusion light-reach> (<reason>)`, a greyed
 "Shadow voxel guard: active" entry on the Shader Perf page and a line in each guarded option's tooltip. Light-reach agent:
 read `ShadowPass.voxelGuardReason()` / rely on the mask; never set bit7 while it is non-null.
@@ -391,10 +391,14 @@ caves, glass, overhangs, light from any elevation incl. exactly vertical and fro
 
 **Auto-off** (F3 `LJ shadow light reach: off (<reason>)`, no jobs, bit7 clear): voxelization guard, Iris frustum kind other
 than Advanced / Box / NonCulling, light-face cull on (the map then relies on back faces that culled sections would provide),
-non-orthographic shadow projection, no client world. A worker error disables it until the option is toggled.
+non-orthographic shadow projection, pack displaces shadow terrain (world curvature, e.g. BSL `WORLD_CURVATURE`: the same
+`IrisTerrainPrograms.shadowDisplacement` scan of the preprocessed shadow vertex/geometry source that gates shadow occlusion;
+no Iris terrain programs counts as a match), no client world. A worker error disables it until the option is toggled.
 
-**Known limits.** Packs that discard or move opaque full-cube terrain in the shadow pass (none of BSL / Complementary /
-Sildur's do: Complementary's dithered discard is entity-only, BSL's plants are non-opaque), block models that extend into a
+**Known limits.** Packs that discard or move opaque full-cube terrain in the shadow pass in a way the displacement scan
+does not recognise. Of BSL / Complementary / Sildur's only BSL with `WORLD_CURVATURE` moves opaque terrain
+(`position.y -= WorldCurvature(position.xz)` on every shadow vertex) and it is caught by the scan (auto-off); Complementary's
+dithered discard is entity-only and its water lift / waving touch non-opaque blocks, BSL's plants are non-opaque. Block models that extend into a
 neighbouring section, and sub-texel rasterisation differences at grazing edges (the same class Iris itself has) are not
 covered. Profiler: culled sections count into the existing shadow `culled` GPU counter (bit5); the F3 line reports
 unreached/target sections, job time, force-cleared sections.
