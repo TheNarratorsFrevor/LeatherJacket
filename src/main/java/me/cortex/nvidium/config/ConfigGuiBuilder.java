@@ -164,17 +164,32 @@ public class ConfigGuiBuilder {
     static final boolean SHADOW_OCCLUSION_CULL_AVAILABLE = true;
     static final boolean DEPTH_PREPASS_AVAILABLE = true;
 
+    /** Voxelization guard reason of the current shaderpack (plan2 §1.3), null if inactive / unknown. Never throws. */
+    private static String voxelGuardReason() {
+        if (!IrisCheck.IRIS_LOADED || !IrisMode.isActive()) {
+            return null;
+        }
+        try {
+            return me.cortex.nvidium.iris.IrisTerrainPrograms.currentShadowWritesImages();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private static OptionImpl<NvidiumConfig, Boolean> tick(String key, OptionImpact impact, boolean available,
                                                            java.util.function.BiConsumer<NvidiumConfig, Boolean> set,
                                                            java.util.function.Function<NvidiumConfig, Boolean> get,
                                                            OptionFlag... flags) {
-        Text tooltip = Text.translatable("nvidium.options." + key + ".tooltip");
-        if (!available) {
-            tooltip = Text.empty().append(tooltip).append("\n\n").append(Text.translatable("nvidium.options.not_available"));
-        }
+        return tick(key, impact, available, null, set, get, flags);
+    }
+
+    private static OptionImpl<NvidiumConfig, Boolean> tick(String key, OptionImpact impact, boolean available, String guard,
+                                                           java.util.function.BiConsumer<NvidiumConfig, Boolean> set,
+                                                           java.util.function.Function<NvidiumConfig, Boolean> get,
+                                                           OptionFlag... flags) {
         return OptionImpl.createBuilder(boolean.class, store)
                 .setName(Text.translatable("nvidium.options." + key + ".name"))
-                .setTooltip(tooltip)
+                .setTooltip(tooltip(key, available, guard))
                 .setControl(TickBoxControl::new)
                 .setImpact(impact)
                 .setEnabled(Nvidium.IS_COMPATIBLE && available)
@@ -183,9 +198,22 @@ public class ConfigGuiBuilder {
                 .build();
     }
 
+    private static Text tooltip(String key, boolean available, String guard) {
+        Text tooltip = Text.translatable("nvidium.options." + key + ".tooltip");
+        if (!available) {
+            tooltip = Text.empty().append(tooltip).append("\n\n").append(Text.translatable("nvidium.options.not_available"));
+        }
+        if (guard != null) {
+            tooltip = Text.empty().append(tooltip).append("\n\n").append(Text.translatable("nvidium.options.shadow_voxel_guard.forced_off", guard));
+        }
+        return tooltip;
+    }
+
     /** Shaderpack (Iris mode) performance options. All read live by the renderer (iris_split_solid is latched per
      *  pass and builds its partner program lazily on first use, so it needs no program rebuild either). */
     private static ImmutableList<OptionGroup> buildShaderPerfGroups() {
+        //Voxelization guard (plan2 §1.3): the renderer forces these opt-ins off for the current pack (config untouched)
+        String guard = voxelGuardReason();
         OptionGroup safe = OptionGroup.createBuilder()
                 .add(tick("shadow_section_cull", OptionImpact.MEDIUM, true,
                         (o, v) -> o.shadow_section_cull = v, o -> o.shadow_section_cull))
@@ -195,8 +223,20 @@ public class ConfigGuiBuilder {
                         (o, v) -> o.debug_gl_errors = v, o -> o.debug_gl_errors))
                 .build();
 
-        OptionGroup experimental = OptionGroup.createBuilder()
-                .add(tick("shadow_clip_xy", OptionImpact.MEDIUM, true,
+        OptionGroup.Builder experimentalB = OptionGroup.createBuilder();
+        if (guard != null) {
+            experimentalB.add(OptionImpl.createBuilder(boolean.class, store)
+                    .setName(Text.translatable("nvidium.options.shadow_voxel_guard.name"))
+                    .setTooltip(Text.translatable("nvidium.options.shadow_voxel_guard.tooltip", guard))
+                    .setControl(TickBoxControl::new)
+                    .setImpact(OptionImpact.VARIES)
+                    .setEnabled(false)
+                    .setBinding((o, v) -> {}, o -> true)
+                    .setFlags()
+                    .build());
+        }
+        OptionGroup experimental = experimentalB
+                .add(tick("shadow_clip_xy", OptionImpact.MEDIUM, true, guard,
                         (o, v) -> o.shadow_clip_xy = v, o -> o.shadow_clip_xy))
                 .add(OptionImpl.createBuilder(int.class, store)
                         .setName(Text.translatable("nvidium.options.shadow_clip_slack.name"))
@@ -211,7 +251,7 @@ public class ConfigGuiBuilder {
                         .build())
                 .add(OptionImpl.createBuilder(int.class, store)
                         .setName(Text.translatable("nvidium.options.shadow_distance_cap.name"))
-                        .setTooltip(Text.translatable("nvidium.options.shadow_distance_cap.tooltip"))
+                        .setTooltip(tooltip("shadow_distance_cap", true, guard))
                         .setControl(option -> new SliderControl(option, 0, NvidiumConfig.SHADOW_DISTANCE_CAP_MAX, 1,
                                 x -> x == 0 ? Text.translatable("nvidium.options.off") : Text.translatable("nvidium.options.chunks", x)))
                         .setImpact(OptionImpact.HIGH)
@@ -219,9 +259,9 @@ public class ConfigGuiBuilder {
                         .setBinding((o, v) -> o.shadow_distance_cap = v, o -> o.shadow_distance_cap)
                         .setFlags()
                         .build())
-                .add(tick("shadow_light_face_cull", OptionImpact.MEDIUM, LIGHT_FACE_CULL_AVAILABLE,
+                .add(tick("shadow_light_face_cull", OptionImpact.MEDIUM, LIGHT_FACE_CULL_AVAILABLE, guard,
                         (o, v) -> o.shadow_light_face_cull = v, o -> o.shadow_light_face_cull))
-                .add(tick("shadow_occlusion_cull", OptionImpact.HIGH, SHADOW_OCCLUSION_CULL_AVAILABLE,
+                .add(tick("shadow_occlusion_cull", OptionImpact.HIGH, SHADOW_OCCLUSION_CULL_AVAILABLE, guard,
                         (o, v) -> o.shadow_occlusion_cull = v, o -> o.shadow_occlusion_cull))
                 .add(tick("depth_prepass", OptionImpact.VARIES, DEPTH_PREPASS_AVAILABLE,
                         (o, v) -> o.depth_prepass = v, o -> o.depth_prepass))

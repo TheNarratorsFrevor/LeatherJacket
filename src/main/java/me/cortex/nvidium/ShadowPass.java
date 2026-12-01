@@ -35,16 +35,21 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  * perf contract), whose address is stored at scene offset 160 of the SHADOW scene only.
  *
  * <pre>
- * cull block (240 B, 16 B aligned, directly after the scene data; region index list follows it):
+ * cull block (256 B, 16 B aligned, directly after the scene data; region index list follows it):
  *   +0   vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
  *   +16  vec4 h1 = { vec3 lightDir (world axes, unit, terrain -> light); float distanceCapBlocks (+inf = none) }
  *   +32  vec4 planes[13]  (a,b,c,w; inside iff dot(abc, p) + w >= 0, p camera-relative to the renderLayer camera)
+ *   +240 vec4 h2 = { float keepHalf (Iris reversed voxel keep box, blocks; read only with bit6); 0; 0; 0 (reserved) }
  *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid
  *          (set only by {@link #setOcclusionValid} after ShadowOcclusion ran for this command list; scene offset 144
  *          then points at ShadowOcclusion's private shadow visibility buffer instead of the main one),
  *          bit5 profiler section counters (extension, only with -Dnvidium.profile; scene offset 184 then points at a
  *          u32 {drawn, culled} slot of {@link ProfileCounters} instead of the main statistics buffer, which no
- *          shadow-mode task path uses)
+ *          shadow-mode task path uses),
+ *          bit6 Iris reversed frustum (with bit0: sections whose box touches the h2.x keep cube skip the plane test),
+ *          bit7 light-reach cull results valid (reserved for the light-reach agent; no consumer yet)
+ *   Voxelization guard (plan2 §1.3): while {@link #voxelGuardReason()} is non-null the effective flags never carry
+ *   {@link #VOXEL_GUARDED_FLAGS} (XY clip, light-face cull, distance cap, occlusion, light reach); the config is untouched.
  * </pre>
  *
  * The command list + scene are built once per shadow frame (the opaque call always rebuilds, see
@@ -52,13 +57,21 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  */
 final class ShadowPass {
     // ---- shadow cull block contract (see class javadoc) ----
-    static final int CULL_BLOCK_SIZE = 32 + IrisShadowCullData.MAX_PLANES * 16;//240
+    static final int CULL_BLOCK_SIZE = 32 + IrisShadowCullData.MAX_PLANES * 16 + 16;//256
+    /** Byte offset of h2 (keep box) inside the cull block. */
+    static final int CULL_H2_OFFSET = 32 + IrisShadowCullData.MAX_PLANES * 16;//240
     static final int FLAG_IRIS_CULL = 1;
     static final int FLAG_XY_CLIP = 1 << 1;
     static final int FLAG_LIGHT_FACE_CULL = 1 << 2;
     static final int FLAG_DISTANCE_CAP = 1 << 3;
     static final int FLAG_SHADOW_OCCLUSION_VALID = 1 << 4;
     static final int FLAG_PROFILE_COUNTERS = 1 << 5;
+    static final int FLAG_IRIS_REVERSED = 1 << 6;
+    /** Reserved for the light-reach cull (plan2 §1.1 W1): "light-reach results valid". Masked by the voxel guard. */
+    static final int FLAG_LIGHT_REACH_VALID = 1 << 7;
+    /** Opt-ins that drop shadow geometry Iris+Sodium would draw: forced off while the voxelization guard fires. */
+    static final int VOXEL_GUARDED_FLAGS = FLAG_XY_CLIP | FLAG_LIGHT_FACE_CULL | FLAG_DISTANCE_CAP
+            | FLAG_SHADOW_OCCLUSION_VALID | FLAG_LIGHT_REACH_VALID;
     /** Extra margin (blocks) the GPU test adds around the full 16^3 section box; CPU region tests use the same. */
     static final float CULL_MARGIN = 0.5f;
 
@@ -94,6 +107,8 @@ final class ShadowPass {
     private float keyCfgSlack;
     private int keyCfgCap;
     private long keyOccVis;
+    /** Scene offset 144 override actually written by the last build (0 when occlusion was not requested or guarded). */
+    private long builtOccVis;
     private float keyFogStart, keyFogEnd, keyFogR, keyFogG, keyFogB, keyFogA;
     private int keyFogShape;
 
@@ -102,6 +117,10 @@ final class ShadowPass {
     private int statFlags;
     private int statRegionsTested, statRegionsDrawn, statCulledFrustum, statCulledCap, statCulledXY;
     private long statCacheHits, statBuilds;
+    /** Voxelization guard reason of the last build (null = not active). */
+    private String statGuard;
+    /** Config flags of the last build that the guard removed. */
+    private int statGuardedOff;
 
     private boolean deleted;
 
@@ -278,23 +297,44 @@ final class ShadowPass {
 
         // ---- gather culling inputs ----
         int kind = IrisShadowCullData.KIND_UNSUPPORTED;
-        //The kind is also read when only occlusion is requested (it is gated on Iris's default frustum)
-        if ((cfgFlags & (FLAG_IRIS_CULL | FLAG_SHADOW_OCCLUSION_VALID)) != 0) {
+        boolean reversedFrustum = false;
+        //The kind is also read when only an opt-in is requested: occlusion is gated on Iris's default frustum, and the
+        // reversed frustum (shadow.culling=reversed) arms the voxelization guard
+        if ((cfgFlags & (FLAG_IRIS_CULL | VOXEL_GUARDED_FLAGS)) != 0) {
             kind = this.cullData.read(((IViewportTest) (Object) shadowViewport).nvidium$getFrustum());
+            reversedFrustum = this.cullData.reversedClass;
         }
         this.statKind = kind;
+
+        // ---- voxelization guard (plan2 §1.3): effective flags only, the config is never changed ----
+        String guard = voxelGuard(reversedFrustum);
+        this.statGuard = guard;
+        this.statGuardedOff = guard != null ? (cfgFlags & VOXEL_GUARDED_FLAGS) : 0;
+        long occVisKey = occVis;
+        if (guard != null) {
+            occVis = 0;//scene offset 144 keeps the main pointer; ShadowOcclusion refuses through its own blocker
+        }
         if (kind == IrisShadowCullData.KIND_CULL_EVERYTHING && (cfgFlags & FLAG_IRIS_CULL) != 0) {
             //Iris renders no terrain at all with this frustum
             this.statFlags = cfgFlags;
             this.statRegionsTested = this.statRegionsDrawn = this.statCulledFrustum = this.statCulledCap = this.statCulledXY = 0;
             this.gpuFlags = 0;
-            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, 0);
+            this.builtOccVis = 0;
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, 0);
             return 0;
         }
 
         int flags = cfgFlags & ~(FLAG_IRIS_CULL | FLAG_SHADOW_OCCLUSION_VALID);
-        if ((cfgFlags & FLAG_IRIS_CULL) != 0 && (kind == IrisShadowCullData.KIND_ADVANCED || kind == IrisShadowCullData.KIND_BOX)) {
+        if (guard != null) {
+            flags &= ~VOXEL_GUARDED_FLAGS;
+        }
+        if ((cfgFlags & FLAG_IRIS_CULL) != 0 && (kind == IrisShadowCullData.KIND_ADVANCED || kind == IrisShadowCullData.KIND_BOX
+                || kind == IrisShadowCullData.KIND_REVERSED)) {
             flags |= FLAG_IRIS_CULL;
+            //Reversed: cull box (h0.x) -> keep box (h2.x, only if Iris has one) -> planes
+            if (kind == IrisShadowCullData.KIND_REVERSED && this.cullData.keepHalf >= 0.0f) {
+                flags |= FLAG_IRIS_REVERSED;
+            }
         }
         this.statFlags = flags;
         float capBlocks = cap > 0 ? cap * 16.0f : Float.POSITIVE_INFINITY;
@@ -359,7 +399,8 @@ final class ShadowPass {
 
         if (count == 0) {
             this.gpuFlags = 0;
-            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, 0);
+            this.builtOccVis = 0;
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, 0);
             return 0;
         }
 
@@ -427,7 +468,8 @@ final class ShadowPass {
         nglNamedBufferSubData(this.commandBuffer, 0, count * 8L, this.commandScratch);
         nglNamedBufferSubData(this.sceneBuffer, 0, this.regionListOffset + count * 2L, this.sceneScratch);
         this.gpuFlags = flags;
-        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, count);
+        this.builtOccVis = occVis;
+        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVisKey, count);
         return count;
     }
 
@@ -442,12 +484,19 @@ final class ShadowPass {
         double dx = px - t.x, dy = py - t.y, dz = pz - t.z;
 
         float boxHalf = Float.POSITIVE_INFINITY;
+        float keepHalf = 0.0f;
         int planeCount = 0;
         if ((flags & FLAG_IRIS_CULL) != 0) {
             IrisShadowCullData cd = this.cullData;
+            float widen = (float) Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
             if (Float.isFinite(cd.boxHalf)) {
                 //Box is centred on the viewport camera; widen conservatively by the offset
-                boxHalf = cd.boxHalf + (float) Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+                boxHalf = cd.boxHalf + widen;
+            }
+            if ((flags & FLAG_IRIS_REVERSED) != 0) {
+                //Keep box: a larger keep box only skips more plane tests (keeps more), so widening stays conservative.
+                // +inf (or huge) = keep everything that survived the cull box, which the shader handles (>= 1e30 = "no box").
+                keepHalf = Float.isFinite(cd.keepHalf) ? cd.keepHalf + widen : Float.POSITIVE_INFINITY;
             }
             planeCount = cd.planeCount;
             for (int i = 0; i < planeCount; i++) {
@@ -484,6 +533,28 @@ final class ShadowPass {
         MemoryUtil.memPutFloat(cb + 20, l.y);
         MemoryUtil.memPutFloat(cb + 24, l.z);
         MemoryUtil.memPutFloat(cb + 28, capBlocks);
+        MemoryUtil.memPutFloat(cb + CULL_H2_OFFSET, keepHalf);//h2.yzw stay 0 (reserved)
+    }
+
+    /**
+     * Voxelization guard reason for this build, null if inactive: the Iris reversed frustum (shadow.culling=reversed),
+     * or {@link me.cortex.nvidium.iris.IrisTerrainPrograms#currentShadowWritesImages()} (Iris packHasVoxelization,
+     * reversed directive, image/SSBO/atomic writes in a shadow stage). Never throws.
+     */
+    private static String voxelGuard(boolean reversedFrustum) {
+        if (reversedFrustum) {
+            return "the pack uses reversed shadow culling (shadow.culling=reversed, voxel volume)";
+        }
+        try {
+            return me.cortex.nvidium.iris.IrisTerrainPrograms.currentShadowWritesImages();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Voxelization guard reason of the last build (null = inactive). For the light-reach cull and debug output. */
+    String voxelGuardReason() {
+        return this.statGuard;
     }
 
     /**
@@ -523,7 +594,7 @@ final class ShadowPass {
         if (this.deleted || !this.cacheValid || this.cachedCount == 0) return;
         int want = valid ? (this.gpuFlags | FLAG_SHADOW_OCCLUSION_VALID) : (this.gpuFlags & ~FLAG_SHADOW_OCCLUSION_VALID);
         if (want == this.gpuFlags) return;
-        if (valid && this.keyOccVis == 0) return;//scene offset 144 does not point at the shadow visibility buffer
+        if (valid && (this.builtOccVis == 0 || this.statGuard != null)) return;//offset 144 is not the shadow visibility buffer / voxel guard
         long word = this.sceneScratch + this.cullOffset + 8;
         MemoryUtil.memPutInt(word, want);
         nglNamedBufferSubData(this.sceneBuffer, this.cullOffset + 8, 4, word);
@@ -656,6 +727,7 @@ final class ShadowPass {
     /** F3 lines (integrator: call from RenderPipeline.addDebugInfo when Iris mode is active). */
     void addDebugInfo(List<String> info) {
         info.add("LJ shadow cull: " + IrisShadowCullData.kindName(this.statKind)
+                + ((this.statFlags & FLAG_IRIS_REVERSED) != 0 ? " +keep" : "")
                 + ((this.statFlags & FLAG_XY_CLIP) != 0 ? " +xy" : "")
                 + ((this.statFlags & FLAG_DISTANCE_CAP) != 0 ? " +cap" : "")
                 + ((this.statFlags & FLAG_LIGHT_FACE_CULL) != 0 ? " +face" : "")
@@ -663,6 +735,18 @@ final class ShadowPass {
         info.add("LJ shadow regions: " + this.statRegionsDrawn + "/" + this.statRegionsTested
                 + " (frustum -" + this.statCulledFrustum + ", cap -" + this.statCulledCap + ", xy -" + this.statCulledXY
                 + ") builds " + this.statBuilds + " reuse " + this.statCacheHits);
+        if (this.statGuard != null) {
+            info.add("LJ shadow voxel guard: " + (this.statGuardedOff != 0 ? "forced off" + guardedNames(this.statGuardedOff) : "active")
+                    + " (" + this.statGuard + ")");
+        }
+    }
+
+    private static String guardedNames(int f) {
+        return ((f & FLAG_XY_CLIP) != 0 ? " xy" : "")
+                + ((f & FLAG_DISTANCE_CAP) != 0 ? " cap" : "")
+                + ((f & FLAG_LIGHT_FACE_CULL) != 0 ? " face" : "")
+                + ((f & FLAG_SHADOW_OCCLUSION_VALID) != 0 ? " occlusion" : "")
+                + ((f & FLAG_LIGHT_REACH_VALID) != 0 ? " light-reach" : "");
     }
 
     void delete() {

@@ -7,16 +7,21 @@
 //      [0] h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
 //      [1] h1 = { vec3 lightDir (unit, world axes, terrain -> light); float distanceCapBlocks (+inf = none) }
 //      [2..14] planes[13] (a, b, c, w): inside iff dot(abc, p) + w >= 0, p relative to the camera
+//      [15] h2 = { float keepHalf (Iris reversed voxel keep box, blocks; read only with bit6); 0, 0, 0 reserved }
 //      flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (nvd_shadowLightFaceDropMask, opaque
 //             task only), bit3 distance cap, bit4 shadow occlusion results valid (nvd_shadowOccluded: scene
 //             offset 144 then points at ShadowOcclusion's private shadow visibility buffer, bit0 = visible),
 //             bit5 profiler section counters (extension; set only with -Dnvidium.profile: statistics_buffer at
-//             scene offset 184 then points at ShadowPass's u32 {drawn, culled} slot; shadow mode never uses it otherwise)
+//             scene offset 184 then points at ShadowPass's u32 {drawn, culled} slot; shadow mode never uses it otherwise),
+//             bit6 Iris reversed frustum (only together with bit0), bit7 light-reach results valid (reserved, no
+//             consumer here yet; ShadowPass never sets bits 1-4/7 for packs that voxelize in the shadow pass)
 //    All tests use the FULL 16^3 section box (+NVD_SHADOW_CULL_MARGIN blocks), never the tight geometry box, so
 //    waving / displacement in the pack's shadow vertex shader stays covered.
 //    - Iris frustum (bit0): exactly Iris's Sodium-side test (MixinAdvancedShadowCullingFrustum.testAab):
 //      BoxCuller.isCulledSodium (symmetric +-boxHalf box around the camera) || p-vertex test failing for any plane
 //      (AdvancedShadowCullingFrustum.checkCornerVisibility: plane.x < 0 ? min : max ...; outside if dot < -w).
+//      With bit6 (ReversedAdvancedShadowCullingFrustum.testAab): boxHalf is Iris's distanceCuller (culls), then a box
+//      touching the voxel keep cube (+-keepHalf, Iris boxCuller) is kept without the plane test, else the planes.
 //    - Distance cap (bit3): the same box test against +-distanceCapBlocks.
 //    - XY clip (bit1): light-space test with the scene MVP; culled only if all 8 corners are outside the
 //      same x or y clip plane, |c| <= xySlack * w. Z is never tested (packs squash shadow depth). Opt-in: shadow
@@ -31,6 +36,8 @@
 #define NVD_SC_FLAG_DISTCAP   8u
 #define NVD_SC_FLAG_OCCLUSION 16u
 #define NVD_SC_FLAG_PROFILE   32u
+#define NVD_SC_FLAG_REVERSED  64u
+#define NVD_SC_FLAG_LIGHTREACH 128u
 #define NVD_SC_MAX_PLANES     13u
 #define NVD_SHADOW_CULL_MARGIN 0.5
 // Boxes at or above this half size count as "no box" (robust against +inf handling)
@@ -59,7 +66,10 @@ bool nvd_sectionOutsideShadowCull(ivec3 relChunk) {
         if (nvd_scOutsideCube(lo, hi, h0.x)) {
             return true;
         }
-        uint planeCount = min(floatBitsToUint(h0.y), NVD_SC_MAX_PLANES);
+        // Reversed: anything touching the voxel keep cube is drawn regardless of the planes (Iris returns true there;
+        // the distance cap / XY clip below are forced off for such packs by the voxelization guard)
+        bool keep = (flags & NVD_SC_FLAG_REVERSED) != 0u && !nvd_scOutsideCube(lo, hi, nvd_tscene.shadowCull[15].x);
+        uint planeCount = keep ? 0u : min(floatBitsToUint(h0.y), NVD_SC_MAX_PLANES);
         for (uint i = 0u; i < planeCount; i++) {
             vec4 plane = nvd_tscene.shadowCull[2u + i];
             // p-vertex: the corner furthest along the plane normal (JOML / Iris: plane.x < 0 ? min : max)
