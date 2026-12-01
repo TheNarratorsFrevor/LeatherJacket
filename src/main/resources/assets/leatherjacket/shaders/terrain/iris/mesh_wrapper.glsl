@@ -18,6 +18,10 @@
 //  NVD_SEPARATE_AO        Iris pack directive separateAo=true (vertex byte 6 holds AO instead of the
 //                         low light nibbles); must match IrisMode.separateAo of the loaded geometry
 //  NVD_SHADOW             accepted, currently unused in the mesh stage
+//  NVD_INVARIANT_POSITION depth prepass pair only (Kind.DEPTH_PREPASS / SOLID_INVARIANT): gl_Position is invariant,
+//                         so the depth-only and the colour program produce identical depth for the same vertex
+//  NVD_PRECISE_POSITION   with NVD_INVARIANT_POSITION: iris_vs_Position is also re-qualified precise (no FMA
+//                         contraction differences between the two compiles)
 //
 // Vertex record (A -> B contract, 16 B per vertex, 4 vertices per quad):
 //  V.x  = x u16 | y u16<<16            V.y 0-15 = z u16
@@ -243,6 +247,16 @@ void nvd_emitQuadIndices(uint nvd_q) {
     gl_PrimitiveIndicesNV[nvd_prim + 4u] = nvd_vtx + 3u;
     gl_PrimitiveIndicesNV[nvd_prim + 5u] = nvd_vtx + 0u;
 }
+
+#ifdef NVD_INVARIANT_POSITION
+// Only gl_Position is used by this wrapper (and never by converted pack code), so the redeclared block lists just it.
+out gl_MeshPerVertexNV {
+    invariant vec4 gl_Position;
+} gl_MeshVerticesNV[];
+#ifdef NVD_PRECISE_POSITION
+precise iris_vs_Position;
+#endif
+#endif
 
 // --------------------------------------------------------------------------------------------
 // Entry point: one thread per output vertex, thread lid = 4*q + corner.

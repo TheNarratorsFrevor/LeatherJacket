@@ -724,6 +724,10 @@ public class RenderPipeline {
                 if (split != null) {
                     info.add("LJ solid split: " + split);
                 }
+                String prepass = IrisTerrainPrograms.currentPrepassStatus();
+                if (prepass != null) {
+                    info.add("LJ depth prepass: " + prepass);
+                }
             } catch (RuntimeException | LinkageError e) {
                 IrisGlState.warnOnce("debugInfo", "LeatherJacket: failed to build Iris debug lines: " + e);
             }

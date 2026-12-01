@@ -50,7 +50,7 @@ public class NvidiumConfig {
     public int shadow_distance_cap = 0;
     /** Light-space occlusion cull of shadow sections (experimental, wave 2). */
     public boolean shadow_occlusion_cull = false;
-    /** Depth prepass for gbuffer opaque terrain (experimental, wave 2). */
+    /** Depth prepass for gbuffer solid terrain (experimental, opt-in; docs/IRIS_CONTRACTS.md "Depth prepass"). */
     public boolean depth_prepass = false;
 
     public static final float SHADOW_CLIP_SLACK_MIN = 1.0f;

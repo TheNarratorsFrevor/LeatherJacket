@@ -108,6 +108,11 @@ public class IrisTerrainPrograms {
     private boolean solidResolved = false, shadowSolidResolved = false;
     private String solidStatus = "not built", shadowSolidStatus = "not built";
 
+    // Depth prepass pair (perf §4.4), built lazily the first time depth_prepass is on for this pipeline.
+    private IrisTerrainProgram prepassDepth = null, prepassColour = null;
+    private boolean prepassResolved = false;
+    private String prepassStatus = "not built";
+
     private IrisTerrainPrograms(SodiumTerrainPipeline stp, IrisTerrainProgram opaque, IrisTerrainProgram translucent,
                                 IrisTerrainProgram shadowOpaque, IrisTerrainProgram shadowTranslucent) {
         this.stp = stp;
@@ -213,6 +218,106 @@ public class IrisTerrainPrograms {
         }
     }
 
+    // ---- depth prepass (perf plan §4.4, opt-in config depth_prepass) ----
+
+    /** Depth-only fragment stage of the DEPTH_PREPASS program. Writes nothing: colour writes are masked during the
+     *  prepass draw and depth comes from the rasterizer (no gl_FragDepth, no discard => early depth). */
+    static final String DEPTH_ONLY_FRAGMENT = "#version 460 core\nvoid main() {\n}\n";
+
+    /**
+     * Makes sure the gbuffer depth prepass pair (DEPTH_PREPASS + SOLID_INVARIANT) exists if it can, and attaches it
+     * to the opaque (cutout) program. Runs at most once per pipeline; failures only leave the prepass off (logged once),
+     * they never blacklist the pack. Call outside the NV client-state section (it compiles two programs).
+     * <p>Only quads the Iris SOLID program would draw take part (no discard / gl_FragDepth in its patched fragment
+     * shader), so the prepass never needs alpha testing. Both programs use the same composed task + mesh stage with an
+     * invariant gl_Position, so the colour draw's depth equals the prepass depth (plus a polygon-offset safety margin).
+     */
+    public void ensurePrepass() {
+        if (prepassResolved) return;
+        prepassResolved = true;
+        String status;
+        IrisTerrainProgram depth = null, colour = null;
+        long start = System.nanoTime();
+        try {
+            String fs = opt(stp.getTerrainSolidFragmentShaderSource());
+            String vs = opt(stp.getTerrainSolidVertexShaderSource());
+            String why = splitBlocker(fs);
+            if (opaque == null) {
+                status = "off (no terrain cutout program)";
+            } else if (why != null) {
+                status = "off (" + why + ")";
+            } else if (vs == null) {
+                status = "off (no terrain solid vertex shader)";
+            } else if (opt(stp.getTerrainSolidGeometryShaderSource()) != null) {
+                status = "off (the solid program has a geometry shader)";
+            } else if (stp.getTerrainSolidFramebuffer() == null) {
+                status = "off (no terrain solid framebuffer)";
+            } else {
+                // First try invariant + precise position math; if the driver rejects the 'precise' re-qualification,
+                // fall back to invariant only (the polygon-offset margin covers what precise would have guaranteed).
+                RuntimeException first = null;
+                for (boolean precise : new boolean[]{true, false}) {
+                    try {
+                        depth = buildProgram(stp, Kind.DEPTH_PREPASS, vs, fs, precise);
+                        colour = buildProgram(stp, Kind.SOLID_INVARIANT, vs, fs, precise);
+                        first = null;
+                        break;
+                    } catch (RuntimeException e) {
+                        if (depth != null) {
+                            try { depth.delete(); } catch (Throwable ignored) { }
+                            depth = null;
+                        }
+                        colour = null;
+                        if (first == null) first = e;
+                        if (precise) {
+                            Nvidium.LOGGER.warn("[Nvidium/Iris] Depth prepass build with precise position failed ({}), retrying with invariant only", e.getMessage());
+                        }
+                    }
+                }
+                if (first != null) throw first;
+                status = "on";
+            }
+        } catch (Throwable t) {
+            status = "off (build failed: " + t.getMessage() + ")";
+            Nvidium.LOGGER.warn("[Nvidium/Iris] Could not build the depth prepass programs; the depth prepass stays off for this pack: {}", t.toString());
+            if (depth != null) {
+                try { depth.delete(); } catch (Throwable ignored) { }
+            }
+            if (colour != null) {
+                try { colour.delete(); } catch (Throwable ignored) { }
+            }
+            depth = null;
+            colour = null;
+        } finally {
+            drainGlErrors("depth prepass program build");
+        }
+        prepassDepth = depth;
+        prepassColour = colour;
+        prepassStatus = status;
+        if (opaque != null) {
+            opaque.setPrepass(depth, colour);
+        }
+        Nvidium.LOGGER.info("[Nvidium/Iris] Depth prepass for pack '{}': {}{}", safePackName(), status,
+                depth != null ? " (" + (System.nanoTime() - start) / 1_000_000 + " ms, depth " + depth.quadsPerMeshlet()
+                        + " / colour " + colour.quadsPerMeshlet() + " quads/meshlet)" : "");
+    }
+
+    /** One-line depth prepass status for debug output (F3 / logs). */
+    public String prepassStatus() {
+        if (Nvidium.config == null || !Nvidium.config.depth_prepass) {
+            return "off (config)";
+        }
+        if (!"on".equals(prepassStatus)) return prepassStatus;
+        if (opaque == null || !opaque.hasPrepass()) return "off (disabled after a runtime error, see log)";
+        return prepassStatus;
+    }
+
+    /** Depth prepass status of the currently cached programs, or null if none are built. Never throws. */
+    public static String currentPrepassStatus() {
+        IrisTerrainPrograms p = cached;
+        return p == null ? null : p.prepassStatus();
+    }
+
     /** One-line split status for debug output (F3 / logs). */
     public String splitStatus() {
         return "split gbuffer: " + liveStatus(solidStatus, opaque) + ", shadow: " + liveStatus(shadowSolidStatus, shadowOpaque);
@@ -235,7 +340,8 @@ public class IrisTerrainPrograms {
     private void deletePrograms() {
         if (opaque != null) opaque.setSplitSolid(null);
         if (shadowOpaque != null) shadowOpaque.setSplitSolid(null);
-        for (IrisTerrainProgram p : new IrisTerrainProgram[]{opaque, translucent, shadowOpaque, shadowTranslucent, solid, shadowSolid}) {
+        if (opaque != null) opaque.setPrepass(null, null);
+        for (IrisTerrainProgram p : new IrisTerrainProgram[]{opaque, translucent, shadowOpaque, shadowTranslucent, solid, shadowSolid, prepassDepth, prepassColour}) {
             if (p != null) {
                 try {
                     p.delete();
@@ -335,8 +441,15 @@ public class IrisTerrainPrograms {
     }
 
     private static IrisTerrainProgram buildProgram(SodiumTerrainPipeline stp, Kind kind, String vs, String fs) {
+        return buildProgram(stp, kind, vs, fs, kind.invariantPosition);
+    }
+
+    /** @param precisePosition only for kinds with an invariant position: also mark iris_vs_Position precise. */
+    private static IrisTerrainProgram buildProgram(SodiumTerrainPipeline stp, Kind kind, String vs, String fs, boolean precisePosition) {
         MeshShaderConverter.Result conv;
         try {
+            // A depth-only kind is converted against the real pack FS too, so its mesh body is identical to its colour
+            // partner's; only the composed fragment stage differs (compileAndLink).
             conv = MeshShaderConverter.convert(vs, fs);
             if (conv == null || conv.body() == null || conv.fragment() == null) {
                 throw new UnsupportedPackException("converter returned no result");
@@ -351,13 +464,13 @@ public class IrisTerrainPrograms {
         int quads = pickQuadsPerMeshlet(kind, conv.outputSlots());
         int program;
         try {
-            program = compileAndLink(kind, vs, fs, conv, quads);
+            program = compileAndLink(kind, vs, fs, conv, quads, precisePosition);
         } catch (CompileFailure f) {
             if (quads == 8 && f.retryWithFewerQuads) {
                 Nvidium.LOGGER.warn("[Nvidium/Iris] {} failed to build with 8 quads/meshlet, retrying with 4", kind.id);
                 try {
                     quads = 4;
-                    program = compileAndLink(kind, vs, fs, conv, quads);
+                    program = compileAndLink(kind, vs, fs, conv, quads, precisePosition);
                 } catch (CompileFailure f2) {
                     throw new UnsupportedPackException(kind.id + ": " + f2.getMessage() + " (also failed with 8 quads/meshlet: " + f.getMessage() + ")");
                 }
@@ -449,6 +562,11 @@ public class IrisTerrainPrograms {
     }
 
     static String composeMesh(Kind kind, int quads, MeshShaderConverter.Result conv) {
+        return composeMesh(kind, quads, conv, kind.invariantPosition);
+    }
+
+    /** @param precisePosition with kind.invariantPosition: also re-qualify iris_vs_Position as precise. */
+    static String composeMesh(Kind kind, int quads, MeshShaderConverter.Result conv, boolean precisePosition) {
         StringBuilder sb = new StringBuilder(conv.body().length() + 16384);
         // 1. header + pack extensions
         sb.append("#version 460 core\n");
@@ -470,6 +588,11 @@ public class IrisTerrainPrograms {
         // Vertex byte 6 holds AO instead of the light low nibbles when the pack sets separateAo (A -> B contract);
         // the wrapper decodes it according to this define. IrisMode.separateAo is fixed per RSM / pipeline.
         if (IrisMode.separateAo) nvd.add("NVD_SEPARATE_AO");
+        // Depth prepass pair: invariant (+ precise) gl_Position, see mesh_wrapper.glsl. Never set for the default kinds.
+        if (kind.invariantPosition) {
+            nvd.add("NVD_INVARIANT_POSITION");
+            if (precisePosition) nvd.add("NVD_PRECISE_POSITION");
+        }
         appendLines(sb, nvd.build().getDefineStrings());
         // 3. mesh layout
         appendLines(sb, ShaderParser.parseShader("#import <" + MESH_LAYOUT + ">"));
@@ -500,17 +623,18 @@ public class IrisTerrainPrograms {
         }
     }
 
-    private static int compileAndLink(Kind kind, String irisVs, String irisFs, MeshShaderConverter.Result conv, int quads) throws CompileFailure {
+    private static int compileAndLink(Kind kind, String irisVs, String irisFs, MeshShaderConverter.Result conv, int quads,
+                                      boolean precisePosition) throws CompileFailure {
         String name = kind.id + "-q" + quads;
         String task, mesh;
         try {
             task = composeTask(kind, quads);
-            mesh = composeMesh(kind, quads, conv);
+            mesh = composeMesh(kind, quads, conv, precisePosition);
         } catch (Throwable t) {
             IrisDebugDump.write(name, "log", "Failed to load/compose Nvidium Iris shader sources:\n" + IrisDebugDump.stackTrace(t));
             throw new CompileFailure("failed to compose shader sources: " + t, false);
         }
-        String frag = conv.fragment();
+        String frag = kind.depthOnly ? DEPTH_ONLY_FRAGMENT : conv.fragment();
 
         StringBuilder log = new StringBuilder();
         log.append("Nvidium Iris program '").append(kind.id).append("' (NVD_QUADS_PER_MESHLET=").append(quads)

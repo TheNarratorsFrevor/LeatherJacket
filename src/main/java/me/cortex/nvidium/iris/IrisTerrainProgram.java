@@ -33,6 +33,9 @@ public class IrisTerrainProgram {
     /** Quad filter bits OR-ed into nvd_taskMode (opaque task only, see terrain/iris/task.glsl): all opaque quads
      *  (default), solid quads only, cutout quads only. Never pass a filter to a translucent program. */
     public static final int FILTER_ALL = 0, FILTER_SOLID = 1 << 2, FILTER_CUTOUT = 2 << 2;
+    /** OR-ed into nvd_taskMode for the depth prepass draw (opaque task only): skip the STATISTICS_* counters, so a
+     *  section is not counted twice when it is drawn by the prepass and again by the colour pass. */
+    public static final int NO_STATS = 1 << 4;
 
     /** Which Iris program / framebuffer this is. */
     enum Kind {
@@ -44,16 +47,33 @@ public class IrisTerrainProgram {
         /** Iris GBUFFER_SOLID: terrain solid sources, AlphaTest.ALWAYS, solid blend/buffer overrides, solid FB. */
         SOLID("solid", false, false),
         /** Iris SHADOW (non-cutout) program with the OPAQUE task/payload: shadow VS + getShadowFragmentShaderSource. */
-        SHADOW_SOLID("shadow_solid", false, true);
+        SHADOW_SOLID("shadow_solid", false, true),
+        // Depth prepass pair (perf §4.4, config depth_prepass). Appended after the split partners (harness indexes by ordinal).
+        /** Same as SOLID, but the mesh stage is built with an invariant (+ precise) gl_Position so that its depth is
+         *  bit-identical to DEPTH_PREPASS. Used instead of SOLID for the solid colour draw while the prepass is on. */
+        SOLID_INVARIANT("solid_invariant", false, false, true, false),
+        /** Depth-only partner of SOLID_INVARIANT: same task + converted solid vertex code (same invariant position),
+         *  empty fragment shader. Drawn with colour writes off before the gbuffer solid colour draw. */
+        DEPTH_PREPASS("depth_prepass", false, false, true, true);
 
         final String id;
         final boolean translucent;
         final boolean shadow;
+        /** Mesh stage redeclares gl_Position invariant (NVD_INVARIANT_POSITION, see mesh_wrapper.glsl). */
+        final boolean invariantPosition;
+        /** Fragment stage is an empty main() instead of the converted pack fragment shader. */
+        final boolean depthOnly;
 
         Kind(String id, boolean translucent, boolean shadow) {
+            this(id, translucent, shadow, false, false);
+        }
+
+        Kind(String id, boolean translucent, boolean shadow, boolean invariantPosition, boolean depthOnly) {
             this.id = id;
             this.translucent = translucent;
             this.shadow = shadow;
+            this.invariantPosition = invariantPosition;
+            this.depthOnly = depthOnly;
         }
     }
 
@@ -86,6 +106,12 @@ public class IrisTerrainProgram {
     /** Latched in begin(): whether raster() splits this pass (config may change between passes, never within one). */
     private boolean splitThisPass = false;
 
+    /** Depth prepass pair (OPAQUE only): depth-only program + the invariant solid colour program. Both null when the
+     *  prepass is unavailable for this pack. Set by IrisTerrainPrograms. */
+    private IrisTerrainProgram prepassDepth = null, prepassColour = null;
+    /** Latched in begin(): whether raster() runs the depth prepass this pass. */
+    private boolean prepassThisPass = false;
+
     /** Takes ownership of the linked {@code program}; on exception here the caller deletes it. */
     IrisTerrainProgram(Kind kind, int program, int quadsPerMeshlet, SodiumTerrainPipeline stp) {
         this.kind = kind;
@@ -94,7 +120,14 @@ public class IrisTerrainProgram {
         this.stp = stp;
 
         switch (kind) {
-            case SOLID -> {
+            case DEPTH_PREPASS -> {
+                // Depth only: solid FB (its depth attachment), no colour output so no blend/buffer overrides
+                this.framebuffer = stp.getTerrainSolidFramebuffer();
+                this.blendOverride = null;
+                this.bufferOverrides = null;
+                this.alphaRef = net.coderbot.iris.gl.blending.AlphaTest.ALWAYS.getReference();
+            }
+            case SOLID, SOLID_INVARIANT -> {
                 // Iris IrisChunkProgramOverrides: GBUFFER_SOLID uses the solid FB, solid overrides and AlphaTest.ALWAYS
                 this.framebuffer = stp.getTerrainSolidFramebuffer();
                 this.blendOverride = stp.getTerrainSolidBlendOverride();
@@ -228,10 +261,58 @@ public class IrisTerrainProgram {
                 disableSplit("uploading the " + splitSolid.kind.id + " pass uniforms failed: " + e, e);
             }
         }
+
+        // Depth prepass (gbuffer OPAQUE only; prepassDepth is never attached to any other program). Off = no work at all.
+        prepassThisPass = false;
+        if (prepassDepth != null && prepassColour != null && prepassEnabledByConfig()) {
+            try {
+                prepassDepth.uploadPassUniforms(matrices);
+                prepassColour.uploadPassUniforms(matrices);
+                prepassThisPass = true;
+            } catch (RuntimeException | LinkageError e) {
+                disablePrepass("uploading the depth prepass uniforms failed: " + e, e);
+            }
+        }
     }
 
     private static boolean splitEnabledByConfig() {
         return Nvidium.config == null || Nvidium.config.iris_split_solid;
+    }
+
+    private static boolean prepassEnabledByConfig() {
+        return Nvidium.config != null && Nvidium.config.depth_prepass;
+    }
+
+    /** Depth-only program for the pass begun last, or null (no prepass this pass). Non-null implies
+     *  {@link #prepassColourForPass()} is non-null too. */
+    public IrisTerrainProgram prepassDepthForPass() {
+        return prepassThisPass && !deleted && prepassColour != null ? prepassDepth : null;
+    }
+
+    /** Invariant solid colour program paired with {@link #prepassDepthForPass()}, or null. */
+    public IrisTerrainProgram prepassColourForPass() {
+        return prepassThisPass && !deleted && prepassDepth != null ? prepassColour : null;
+    }
+
+    /** True while a prepass pair is attached (false after disablePrepass or when none was built). */
+    boolean hasPrepass() {
+        return prepassDepth != null && prepassColour != null && !deleted;
+    }
+
+    void setPrepass(IrisTerrainProgram depth, IrisTerrainProgram colour) {
+        this.prepassDepth = depth;
+        this.prepassColour = colour;
+        this.prepassThisPass = false;
+    }
+
+    /** Permanently drops the depth prepass for this program (until the pipeline's programs are rebuilt). Never throws. */
+    public void disablePrepass(String reason, Throwable cause) {
+        prepassThisPass = false;
+        if (prepassDepth != null || prepassColour != null) {
+            Nvidium.LOGGER.warn("[Nvidium/Iris] Disabling the depth prepass for {}: {}", kind.id, reason, cause);
+            prepassDepth = null;// the programs themselves are still owned (and deleted) by IrisTerrainPrograms
+            prepassColour = null;
+        }
     }
 
     /** Fog + matrices only (DSA), as begin() sets them. */
