@@ -16,6 +16,7 @@ import org.lwjgl.opengl.NVMeshShader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /** CONTRACT (owner: Iris glue agent D). Program set for the current Iris pipeline, cached by
  *  (SodiumTerrainPipeline identity, PipelineManager.getVersionCounterForSodiumShaderReload()).
@@ -96,13 +97,20 @@ public class IrisTerrainPrograms {
     }
 
     // ---- instance ----
+    private final SodiumTerrainPipeline stp;
     private final IrisTerrainProgram opaque;
     private final IrisTerrainProgram translucent;
     private final IrisTerrainProgram shadowOpaque;
     private final IrisTerrainProgram shadowTranslucent;
 
-    private IrisTerrainPrograms(IrisTerrainProgram opaque, IrisTerrainProgram translucent,
+    // Solid/cutout split partners (perf §3.4), built lazily the first time the split is wanted for this pipeline.
+    private IrisTerrainProgram solid = null, shadowSolid = null;
+    private boolean solidResolved = false, shadowSolidResolved = false;
+    private String solidStatus = "not built", shadowSolidStatus = "not built";
+
+    private IrisTerrainPrograms(SodiumTerrainPipeline stp, IrisTerrainProgram opaque, IrisTerrainProgram translucent,
                                 IrisTerrainProgram shadowOpaque, IrisTerrainProgram shadowTranslucent) {
+        this.stp = stp;
         this.opaque = opaque;
         this.translucent = translucent;
         this.shadowOpaque = shadowOpaque;
@@ -116,8 +124,110 @@ public class IrisTerrainPrograms {
     /** null when the pack has no shadow pass. */
     public IrisTerrainProgram shadowTranslucent() { return shadowTranslucent; }
 
+    // ---- solid/cutout split (perf plan §3.4) ----
+
+    private static final Pattern DISCARD = Pattern.compile("\\bdiscard\\b");
+
+    /** Why a patched fragment shader can't take the split (null = it can): any discard or gl_FragDepth write removes the
+     *  early-depth benefit, so the old single-draw path (cutout program for every opaque quad) is kept. Conservative
+     *  text scan of the Iris-patched (preprocessed) source; a false positive only disables the optimisation. */
+    static String splitBlocker(String fs) {
+        if (fs == null) return "the pack has no such fragment shader";
+        if (fs.contains("gl_FragDepth")) return "the fragment shader writes gl_FragDepth";
+        if (DISCARD.matcher(fs).find()) return "the fragment shader can discard";
+        return null;
+    }
+
+    /**
+     * Makes sure the gbuffer (shadow = false) or shadow (shadow = true) split partner exists if it can, and attaches it
+     * to its cutout program. Runs at most once per pipeline and pair; failures only disable the split (logged once),
+     * they never blacklist the pack. Call outside the NV client-state section (it may compile programs).
+     */
+    public void ensureSplit(boolean shadow) {
+        if (shadow ? shadowSolidResolved : solidResolved) return;
+        IrisTerrainProgram cutout = shadow ? shadowOpaque : opaque;
+        String status;
+        IrisTerrainProgram built = null;
+        long start = System.nanoTime();
+        try {
+            if (cutout == null) {
+                status = "off (no " + (shadow ? "shadow" : "terrain") + " cutout program)";
+            } else if (shadow) {
+                String fs = opt(stp.getShadowFragmentShaderSource());
+                String vs = opt(stp.getShadowVertexShaderSource());
+                String why = splitBlocker(fs);
+                if (why != null) {
+                    status = "off (" + why + ")";
+                } else if (vs == null) {
+                    status = "off (no shadow vertex shader)";
+                } else {
+                    built = buildProgram(stp, Kind.SHADOW_SOLID, vs, fs);
+                    status = "on";
+                }
+            } else {
+                String fs = opt(stp.getTerrainSolidFragmentShaderSource());
+                String vs = opt(stp.getTerrainSolidVertexShaderSource());
+                String why = splitBlocker(fs);
+                if (why != null) {
+                    status = "off (" + why + ")";
+                } else if (vs == null) {
+                    status = "off (no terrain solid vertex shader)";
+                } else if (opt(stp.getTerrainSolidGeometryShaderSource()) != null) {
+                    status = "off (the solid program has a geometry shader)";
+                } else if (stp.getTerrainSolidFramebuffer() == null) {
+                    status = "off (no terrain solid framebuffer)";
+                } else {
+                    built = buildProgram(stp, Kind.SOLID, vs, fs);
+                    status = "on";
+                }
+            }
+        } catch (Throwable t) {
+            status = "off (build failed: " + t.getMessage() + ")";
+            Nvidium.LOGGER.warn("[Nvidium/Iris] Could not build the {} program; the solid/cutout split stays off for this pack: {}",
+                    shadow ? "shadow solid" : "terrain solid", t.toString());
+            built = null;
+        } finally {
+            drainGlErrors("split program build");
+        }
+        if (shadow) {
+            shadowSolid = built;
+            shadowSolidStatus = status;
+            shadowSolidResolved = true;
+        } else {
+            solid = built;
+            solidStatus = status;
+            solidResolved = true;
+        }
+        if (cutout != null) {
+            cutout.setSplitSolid(built);
+        }
+        Nvidium.LOGGER.info("[Nvidium/Iris] Solid/cutout split ({}) for pack '{}': {}{}", shadow ? "shadow" : "gbuffer",
+                safePackName(), status, built != null ? " (" + (System.nanoTime() - start) / 1_000_000 + " ms, " + built.quadsPerMeshlet() + " quads/meshlet)" : "");
+    }
+
+    private static String safePackName() {
+        try {
+            return String.valueOf(Iris.getCurrentPackName());
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** One-line split status for debug output (F3 / logs). */
+    public String splitStatus() {
+        return "split gbuffer: " + solidStatus + ", shadow: " + shadowSolidStatus;
+    }
+
+    /** Split status of the currently cached programs, or null if none are built. Never throws. */
+    public static String currentSplitStatus() {
+        IrisTerrainPrograms p = cached;
+        return p == null ? null : p.splitStatus();
+    }
+
     private void deletePrograms() {
-        for (IrisTerrainProgram p : new IrisTerrainProgram[]{opaque, translucent, shadowOpaque, shadowTranslucent}) {
+        if (opaque != null) opaque.setSplitSolid(null);
+        if (shadowOpaque != null) shadowOpaque.setSplitSolid(null);
+        for (IrisTerrainProgram p : new IrisTerrainProgram[]{opaque, translucent, shadowOpaque, shadowTranslucent, solid, shadowSolid}) {
             if (p != null) {
                 try {
                     p.delete();
@@ -187,7 +297,7 @@ public class IrisTerrainPrograms {
             } else if (shadow) {
                 Nvidium.LOGGER.warn("[Nvidium/Iris] Iris reports a shadow pass but there is no shadow vertex shader; terrain will not cast shadows");
             }
-            return new IrisTerrainPrograms(opaque, translucent, shadowOpaque, shadowTranslucent);
+            return new IrisTerrainPrograms(stp, opaque, translucent, shadowOpaque, shadowTranslucent);
         } catch (Throwable t) {
             for (IrisTerrainProgram p : built) {
                 try {

@@ -256,6 +256,39 @@ public class XhfpRepackerTest {
             int[] soQ2 = soQ; int sum = 0; for (int i = 0; i < 7; i++) sum += soQ2[i];
             int n2 = XhfpRepacker.packageSection(out2, sum * 64L, offsets, null, null, soP, soC, null, null, 0, 0, 0, false, min, max);
             check(n2 == sum && offsets[7] == 0, "null passes");
+
+            // solid/cutout split record (MIXED section): one extra 64 B slot after the opaque quads
+            check(XhfpRepacker.splitClass(soC, cuC) == XhfpRepacker.SPLIT_MIXED, "split class mixed");
+            check(XhfpRepacker.splitClass(soC, null) == XhfpRepacker.SPLIT_ALL_SOLID, "split class all solid");
+            check(XhfpRepacker.splitClass(null, cuC) == XhfpRepacker.SPLIT_ALL_CUTOUT, "split class all cutout");
+            check(XhfpRepacker.splitClass(null, null) == XhfpRepacker.SPLIT_NONE, "split class none");
+            check(XhfpRepacker.splitClass(new int[7], new int[7]) == XhfpRepacker.SPLIT_NONE, "split class empty");
+            long out3 = alloc((total + 1) * 64);
+            MemoryUtil.memSet(out3, 0xAB, (total + 1) * 64L);
+            int n3 = XhfpRepacker.packageSection(out3, (total + 1) * 64L, offsets, trP, trC, soP, soC, cuP, cuC, cpx, cpy, cpz, false, min, max, true);
+            check(n3 == total + 1, "split record counted");
+            for (int i = 0; i < 7; i++) check(offsets[i] == soQ[i] + cuQ[i], "split: opaque offset unchanged " + i);
+            check(offsets[7] == trTotal, "split: translucent offset unchanged");
+            long rec = out3 + (long) total * 64L;
+            for (int i = 0; i < 7; i++) {
+                int w = MemoryUtil.memGetInt(rec + (i >> 1) * 4L);
+                check(((w >>> ((i & 1) * 16)) & 0xFFFF) == soQ[i], "split record solid count " + i);
+            }
+            check((MemoryUtil.memGetInt(rec + 12) >>> 16) == XhfpRepacker.SPLIT_RECORD_MAGIC, "split record magic");
+            boolean zero = true;
+            for (int b = 16; b < 64; b++) zero &= MemoryUtil.memGetByte(rec + b) == 0;
+            check(zero, "split record tail zeroed");
+            // geometry before the record is identical to the no-record layout
+            long out4 = alloc(total * 64);
+            XhfpRepacker.packageSection(out4, total * 64L, offsets, trP, trC, soP, soC, cuP, cuC, cpx, cpy, cpz, false, min, max);
+            boolean same = true;
+            for (long b = 0; b < total * 64L; b++) same &= MemoryUtil.memGetByte(out3 + b) == MemoryUtil.memGetByte(out4 + b);
+            check(same, "split record does not change the geometry");
+            threw = false;
+            try {
+                XhfpRepacker.packageSection(out3, total * 64L, offsets, trP, trC, soP, soC, cuP, cuC, cpx, cpy, cpz, false, min, max, true);
+            } catch (IllegalStateException e) { threw = true; }
+            check(threw, "split record without room throws");
         }
 
         System.out.println(checks + " checks, " + failures + " failures");

@@ -35,14 +35,64 @@ public class IrisTerrainRasterizer extends Phase {
         if (regionCount <= 0) {
             return;
         }
+        if (!validQpm(program)) {
+            return;
+        }
+        glBufferAddressRangeNV(GL_DRAW_INDIRECT_ADDRESS_NV, 0, commandAddr, regionCount * 8L);//Bind the command buffer
+
+        //Solid/cutout split (perf §3.4): when begin() latched a split partner for this pass, draw the solid quads with
+        // the Iris SOLID program (no alpha discard, like Sodium+Iris), then the cutout quads with this (cutout) program.
+        // Both draws use the same command list; the task shader filters per facing. Draw order matches Iris (solid pass
+        // first). On return the cutout program is current again with its own state, as the caller expects.
+        IrisTerrainProgram solid = program.splitSolidForPass();
+        if (solid != null && validQpm(solid)) {
+            boolean solidActive = false;
+            try {
+                solid.activateFrom(program);
+                solidActive = true;
+                solid.setTaskMode(taskMode | IrisTerrainProgram.FILTER_SOLID);
+                glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+                program.activateFrom(solid);
+                solidActive = false;
+                program.setTaskMode(taskMode | IrisTerrainProgram.FILTER_CUTOUT);
+                glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+                return;
+            } catch (RuntimeException | LinkageError e) {
+                //Never crash or lose terrain over the optimisation: drop the split and draw everything with the cutout program
+                program.disableSplit("switching programs failed: " + e, e);
+                if (solidActive) {
+                    try {
+                        program.activateFrom(solid);
+                    } catch (RuntimeException | LinkageError e2) {
+                        blacklist("IrisTerrainProgram state restore after a failed solid/cutout split failed: " + e2, e2);
+                        return;
+                    }
+                }
+                //Fall through: this frame may draw the solid quads twice (identical depth/colour), never zero times
+            }
+        }
+
+        program.setTaskMode(taskMode);
+        glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+    }
+
+    /**
+     * Shadow-pass draw for the integrator (ShadowPass / RenderPipeline.renderShadowIris). Identical to
+     * {@code raster(program, MODE_SHADOW, regionCount, commandAddr)}: for the SHADOW_OPAQUE program it performs the
+     * SHADOW_SOLID + SHADOW_CUTOUT split automatically when available, for SHADOW_TRANSLUCENT it is a single draw.
+     * The shadow scene UBO address must already be bound, exactly as before.
+     */
+    public void rasterShadow(IrisTerrainProgram program, int regionCount, long commandAddr) {
+        raster(program, IrisTerrainProgram.MODE_SHADOW, regionCount, commandAddr);
+    }
+
+    private static boolean validQpm(IrisTerrainProgram program) {
         int qpm = program.quadsPerMeshlet();
         if (qpm != 8 && qpm != 4) {
             IrisGlState.warnOnce("qpm", "Iris terrain program reports unsupported quadsPerMeshlet=" + qpm + ", skipping terrain draw");
-            return;
+            return false;
         }
-        program.setTaskMode(taskMode);
-        glBufferAddressRangeNV(GL_DRAW_INDIRECT_ADDRESS_NV, 0, commandAddr, regionCount * 8L);//Bind the command buffer
-        glMultiDrawMeshTasksIndirectNV(0, regionCount, 0);
+        return true;
     }
 
     public void delete() {
@@ -68,6 +118,15 @@ public class IrisTerrainRasterizer extends Phase {
             if (programs == null) {
                 IrisGlState.warnOnce("noPipeline", "Nvidium Iris mode: no Iris terrain pipeline available yet, skipping terrain draws (transient)");
                 return null;
+            }
+            //Solid/cutout split partners are built lazily here (outside the NV client-state section) the first time
+            // the split is wanted; ensureSplit never throws for split problems, it only leaves the split off.
+            if (Nvidium.config == null || Nvidium.config.iris_split_solid) {
+                if (kind == Kind.OPAQUE) {
+                    programs.ensureSplit(false);
+                } else if (kind == Kind.SHADOW_OPAQUE) {
+                    programs.ensureSplit(true);
+                }
             }
             return switch (kind) {
                 case OPAQUE -> programs.opaque();

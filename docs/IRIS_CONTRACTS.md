@@ -155,3 +155,35 @@ section allocate/remove.
 ### Debug
 `ShadowPass.addDebugInfo(List<String>)` returns two F3 lines (cull kind + flags; regions drawn/tested and culled by
 frustum/cap/xy; builds vs cache reuses). RenderPipeline (A) calls it from `addDebugInfo` in Iris mode.
+
+## Solid/cutout split (perf plan §3.4, config `iris_split_solid`, default on)
+Sodium+Iris draws the SOLID render pass with Iris's GBUFFER_SOLID / SHADOW program (`AlphaTest.ALWAYS`, no injected `discard`)
+and only the CUTOUT pass with the cutout program. Nvidium now does the same with two draws over the same region command list.
+
+**Geometry / section metadata (Iris mode only; the vanilla path writes class 0 and no record):**
+- Per facing the opaque quads are laid out solid (Sodium SOLID pass) first, then cutout (CUTOUT pass) — unchanged.
+- Section `header.y` bits **26-27** = split class (`XhfpRepacker.SPLIT_*`): 0 none/legacy (no opaque quads or no info),
+  1 all opaque quads solid, 2 all cutout, 3 mixed. Written by `SectionManager.uploadChunkBuildResult` from
+  `RepackagedSectionOutput.splitClass`. (`header.y` bit 17 = hide, 18-25 = section index, 26-27 = split class, 28-31 free.)
+- Mixed sections (class 3) carry a **split record** in one extra 64 B quad slot directly after their last opaque quad
+  (quad index `header.w + translucentCount + sum(opaque facing counts)`; included in `RepackagedSectionOutput.quads`).
+  Its first 16 B are the per-facing solid quad counts packed like `renderRanges` (u32[0] = f0 | f1<<16, u32[1] = f2 | f3<<16,
+  u32[2] = f4 | f5<<16, u32[3] = f6 | 0x5C17<<16); the remaining 48 B are zero. No task ever draws that slot.
+- Classes 1/2 need no record (the matching draw takes the whole section, the other draw skips it).
+
+**Task modes:** `nvd_taskMode` bits 0-1 = mode (0 primary, 1 temporal, 2 shadow) as before; bits 2-3 = quad filter
+(`IrisTerrainProgram.FILTER_ALL/SOLID/CUTOUT` = 0, 1<<2, 2<<2), only for programs built from `terrain/iris/task.glsl`
+(translucent programs mask the filter off). Filter 0 runs the original code path unchanged. With filter SOLID/CUTOUT the
+task emits per facing the solid sub-range `[fr, fr+s)` or the cutout sub-range `[fr+s, fr+count)` (at most 7 bins).
+A missing/invalid record (magic mismatch) means "everything is cutout", so a quad is never drawn twice or dropped.
+
+**Programs:** `Kind.SOLID` (terrain solid VS/FS, solid blend + buffer overrides, terrain solid FB, alpha ref ALWAYS) pairs with
+`OPAQUE`; `Kind.SHADOW_SOLID` (shadow VS + `getShadowFragmentShaderSource`, opaque task) pairs with `SHADOW_OPAQUE`.
+Built lazily by `IrisTerrainPrograms.ensureSplit(shadow)` (called from `IrisTerrainRasterizer.resolve(OPAQUE / SHADOW_OPAQUE)`
+while the config is on), once per pipeline. Auto-skipped (old single-draw path) when the Iris-patched partner FS contains
+`discard` or `gl_FragDepth`, the solid program has a geometry shader, or the build fails — never a blacklist.
+`begin()` of the cutout program latches the split for the pass (config read once per pass) and uploads the partner's
+matrices/fog; `IrisTerrainRasterizer.raster()` then draws SOLID (filter solid) followed by the cutout program (filter cutout),
+switching with `IrisTerrainProgram.activateFrom` (Iris restore + setupState equivalent). Afterwards the cutout program is
+bound with its own state again, so callers (RenderPipeline, the shadow pass) are unchanged. `rasterShadow(program, n, addr)`
+is the same as `raster(program, MODE_SHADOW, n, addr)`. Status string: `IrisTerrainPrograms.currentSplitStatus()`.

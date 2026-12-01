@@ -30,13 +30,21 @@ import java.util.List;
 /** CONTRACT (owner: Iris glue agent D). One linked task+mesh+fragment program built from a pack program. */
 public class IrisTerrainProgram {
     public static final int MODE_PRIMARY = 0, MODE_TEMPORAL = 1, MODE_SHADOW = 2;
+    /** Quad filter bits OR-ed into nvd_taskMode (opaque task only, see terrain/iris/task.glsl): all opaque quads
+     *  (default), solid quads only, cutout quads only. Never pass a filter to a translucent program. */
+    public static final int FILTER_ALL = 0, FILTER_SOLID = 1 << 2, FILTER_CUTOUT = 2 << 2;
 
     /** Which Iris program / framebuffer this is. */
     enum Kind {
         OPAQUE("opaque", false, false),
         TRANSLUCENT("translucent", true, false),
         SHADOW_OPAQUE("shadow_opaque", false, true),
-        SHADOW_TRANSLUCENT("shadow_translucent", true, true);
+        SHADOW_TRANSLUCENT("shadow_translucent", true, true),
+        // Solid/cutout split partners (perf §3.4). Appended last: the offline harness indexes the first four by ordinal.
+        /** Iris GBUFFER_SOLID: terrain solid sources, AlphaTest.ALWAYS, solid blend/buffer overrides, solid FB. */
+        SOLID("solid", false, false),
+        /** Iris SHADOW (non-cutout) program with the OPAQUE task/payload: shadow VS + getShadowFragmentShaderSource. */
+        SHADOW_SOLID("shadow_solid", false, true);
 
         final String id;
         final boolean translucent;
@@ -70,6 +78,13 @@ public class IrisTerrainProgram {
 
     private boolean deleted = false;
     private boolean warnedNoTaskMode = false;
+    private int lastTaskMode = -1;
+
+    /** Solid/cutout split partner (OPAQUE -> SOLID, SHADOW_OPAQUE -> SHADOW_SOLID), null when the split is unavailable
+     *  for this pack/pair. Set by IrisTerrainPrograms. */
+    private IrisTerrainProgram splitSolid = null;
+    /** Latched in begin(): whether raster() splits this pass (config may change between passes, never within one). */
+    private boolean splitThisPass = false;
 
     /** Takes ownership of the linked {@code program}; on exception here the caller deletes it. */
     IrisTerrainProgram(Kind kind, int program, int quadsPerMeshlet, SodiumTerrainPipeline stp) {
@@ -79,6 +94,13 @@ public class IrisTerrainProgram {
         this.stp = stp;
 
         switch (kind) {
+            case SOLID -> {
+                // Iris IrisChunkProgramOverrides: GBUFFER_SOLID uses the solid FB, solid overrides and AlphaTest.ALWAYS
+                this.framebuffer = stp.getTerrainSolidFramebuffer();
+                this.blendOverride = stp.getTerrainSolidBlendOverride();
+                this.bufferOverrides = stp.getTerrainSolidBufferOverrides();
+                this.alphaRef = net.coderbot.iris.gl.blending.AlphaTest.ALWAYS.getReference();
+            }
             case OPAQUE -> {
                 // Iris binds the solid framebuffer for every non-reverse-order pass (IrisChunkProgramOverrides.bindFramebuffer)
                 this.framebuffer = stp.getTerrainSolidFramebuffer();
@@ -194,6 +216,92 @@ public class IrisTerrainProgram {
         }
 
         setTaskMode(kind.shadow ? MODE_SHADOW : MODE_PRIMARY);
+
+        // Solid/cutout split: the partner's per-program uniforms that only begin() sets (matrices, fog) are uploaded
+        // here with DSA calls (no bind); the rest of its state is applied when raster() switches to it.
+        splitThisPass = false;
+        if (splitSolid != null && splitEnabledByConfig()) {
+            try {
+                splitSolid.uploadPassUniforms(matrices);
+                splitThisPass = true;
+            } catch (RuntimeException | LinkageError e) {
+                disableSplit("uploading the " + splitSolid.kind.id + " pass uniforms failed: " + e, e);
+            }
+        }
+    }
+
+    private static boolean splitEnabledByConfig() {
+        return Nvidium.config == null || Nvidium.config.iris_split_solid;
+    }
+
+    /** Fog + matrices only (DSA), as begin() sets them. */
+    private void uploadPassUniforms(ChunkRenderMatrices matrices) {
+        if (deleted) throw new IllegalStateException("IrisTerrainProgram " + kind.id + " used after delete");
+        if (locFogColor >= 0) {
+            float[] c = RenderSystem.getShaderFogColor();
+            GL41C.glProgramUniform4f(program, locFogColor, c[0], c[1], c[2], c[3]);
+        }
+        if (locFogStart >= 0) {
+            GL41C.glProgramUniform1f(program, locFogStart, RenderSystem.getShaderFogStart());
+        }
+        if (locFogEnd >= 0) {
+            GL41C.glProgramUniform1f(program, locFogEnd, RenderSystem.getShaderFogEnd());
+        }
+        if (matrices != null) {
+            setProjectionMatrix(matrices.projection());
+            setModelViewMatrix(matrices.modelView());
+        }
+    }
+
+    /**
+     * Makes this program current in place of {@code previous} in the middle of a pass (solid/cutout split), exactly like
+     * Iris switches between its per-pass programs: undo {@code previous}'s blend override (IrisChunkShaderInterface.restore),
+     * then bind + IrisChunkShaderInterface.setupState for this program. Does not touch the framebuffer, the RenderLayer
+     * state or the NV client states, so it is safe between Nvidium draws.
+     */
+    public void activateFrom(IrisTerrainProgram previous) {
+        if (deleted) throw new IllegalStateException("IrisTerrainProgram " + kind.id + " used after delete");
+        if (previous != null && (previous.blendOverride != null || previous.hasBufferOverrides)) {
+            BlendModeOverride.restore();
+        }
+        GlStateManager._glUseProgram(program);
+        IrisRenderSystem.bindTextureToUnit(GL11C.GL_TEXTURE_2D, IrisSamplers.ALBEDO_TEXTURE_UNIT, TextureUtil.getBlockTextureId());
+        IrisRenderSystem.bindTextureToUnit(GL11C.GL_TEXTURE_2D, IrisSamplers.LIGHTMAP_TEXTURE_UNIT, TextureUtil.getLightTextureId());
+        GlStateManager._activeTexture(GL20C.GL_TEXTURE0 + IrisSamplers.LIGHTMAP_TEXTURE_UNIT);
+        CapturedRenderingState.INSTANCE.setCurrentAlphaTest(alphaRef);
+        if (blendOverride != null) {
+            blendOverride.apply();
+        }
+        if (hasBufferOverrides) {
+            for (BufferBlendOverride o : bufferOverrides) {
+                o.apply();
+            }
+        }
+        uniforms.update();
+        samplers.update();
+        images.update();
+        if (customUniforms != null) {
+            customUniforms.push(this);
+        }
+    }
+
+    /** The split partner to use for the pass begun last, or null (no split: draw everything with this program). */
+    public IrisTerrainProgram splitSolidForPass() {
+        return splitThisPass && !deleted ? splitSolid : null;
+    }
+
+    void setSplitSolid(IrisTerrainProgram solid) {
+        this.splitSolid = solid;
+        this.splitThisPass = false;
+    }
+
+    /** Permanently drops the split for this program (until the pipeline's programs are rebuilt). Never throws. */
+    public void disableSplit(String reason, Throwable cause) {
+        splitThisPass = false;
+        if (splitSolid != null) {
+            Nvidium.LOGGER.warn("[Nvidium/Iris] Disabling the solid/cutout split for {}: {}", kind.id, reason, cause);
+            splitSolid = null;// the program itself is still owned (and deleted) by IrisTerrainPrograms
+        }
     }
 
     // Same math as IrisChunkShaderInterface.setProjectionMatrix
@@ -238,9 +346,14 @@ public class IrisTerrainProgram {
         IrisRenderSystem.bindTextureToUnit(GL11C.GL_TEXTURE_2D, IrisSamplers.LIGHTMAP_TEXTURE_UNIT, TextureUtil.getLightTextureId());
     }
 
-    /** glProgramUniform1ui(nvd_taskMode). */
+    /** glProgramUniform1ui(nvd_taskMode); mode may carry FILTER_* bits (opaque-task programs only). Redundant
+     *  uploads are skipped (the value is per program and persists). */
     public void setTaskMode(int mode) {
         if (deleted) return;
+        if (kind.translucent) {
+            mode &= 3;// translucent_task.glsl has no filter modes
+        }
+        if (mode == lastTaskMode) return;
         if (locTaskMode < 0) {
             if (!warnedNoTaskMode) {
                 warnedNoTaskMode = true;
@@ -249,6 +362,7 @@ public class IrisTerrainProgram {
             return;
         }
         GL41C.glProgramUniform1ui(program, locTaskMode, mode);
+        lastTaskMode = mode;
     }
 
     /** Undo begin(): clear Iris active uniforms/samplers, restore blend override, program 0, pass.endDrawing(),

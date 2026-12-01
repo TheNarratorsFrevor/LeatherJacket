@@ -64,6 +64,23 @@ public final class XhfpRepacker {
     public static final int Q_LOCAL_Y_SHIFT = 24;
     public static final int Q_LOCAL_Z_SHIFT = 28;
 
+    // Solid/cutout split (perf plan §3.4, docs/IRIS_CONTRACTS.md "Solid/cutout split"). Per facing, the opaque quads are
+    // always laid out solid (Sodium SOLID pass) first, then cutout (Sodium CUTOUT pass). The class goes into section
+    // header.y bits 26-27; only MIXED sections carry a trailing 64 B split record (one extra quad slot after the last
+    // opaque quad) holding the per-facing solid quad counts.
+    /** No information (legacy / no opaque quads): split draws treat every opaque quad as cutout. */
+    public static final int SPLIT_NONE = 0;
+    /** Every opaque quad of the section is solid. */
+    public static final int SPLIT_ALL_SOLID = 1;
+    /** Every opaque quad of the section is cutout. */
+    public static final int SPLIT_ALL_CUTOUT = 2;
+    /** Both kinds present: a split record follows the opaque quads. */
+    public static final int SPLIT_MIXED = 3;
+    /** Bit position of the 2 bit split class in section header.y. */
+    public static final int SPLIT_HEADER_SHIFT = 26;
+    /** High 16 bits of the record's 4th u32 (the task shader rejects records without it). */
+    public static final int SPLIT_RECORD_MAGIC = 0x5C17;
+
     // Same constant Sodium's ColorU8.byteToNormalizedFloat uses (1/255 rounded to float)
     private static final float COMPONENT_RANGE_INVERSE = 0.003921569f;
 
@@ -177,6 +194,62 @@ public final class XhfpRepacker {
                                      long[] cutoutPtr, int[] cutoutCount,
                                      float cpx, float cpy, float cpz,
                                      boolean separateAo, Vector3i min, Vector3i max) {
+        return packageSection(outPtr, outBytes, outOffsets, trPtr, trCount, solidPtr, solidCount, cutoutPtr, cutoutCount,
+                cpx, cpy, cpz, separateAo, min, max, false);
+    }
+
+    /**
+     * Split class of a section from its per-facing SOLID / CUTOUT vertex counts (either array may be null).
+     * @return one of {@link #SPLIT_NONE} (no opaque quads), {@link #SPLIT_ALL_SOLID}, {@link #SPLIT_ALL_CUTOUT}, {@link #SPLIT_MIXED}
+     */
+    public static int splitClass(int[] solidCount, int[] cutoutCount) {
+        boolean hasSolid = false, hasCutout = false;
+        for (int i = 0; i < 7; i++) {
+            if (solidCount != null && solidCount[i] >= 4) hasSolid = true;
+            if (cutoutCount != null && cutoutCount[i] >= 4) hasCutout = true;
+        }
+        if (hasSolid && hasCutout) return SPLIT_MIXED;
+        if (hasSolid) return SPLIT_ALL_SOLID;
+        if (hasCutout) return SPLIT_ALL_CUTOUT;
+        return SPLIT_NONE;
+    }
+
+    /** Extra quad slots the given split class appends after the opaque quads (1 for {@link #SPLIT_MIXED}, else 0). */
+    public static int splitRecordQuads(int splitClass) {
+        return splitClass == SPLIT_MIXED ? 1 : 0;
+    }
+
+    /**
+     * Writes the 64 B split record at {@code dst}: u32[0..3] = solid quad count per facing as u16 pairs, packed exactly
+     * like the section's renderRanges (facing 0 low / 1 high, 2 / 3, 4 / 5, 6 / {@link #SPLIT_RECORD_MAGIC}); the remaining
+     * 48 bytes are zero.
+     */
+    public static void writeSplitRecord(long dst, int[] solidQuads) {
+        int[] w = new int[4];
+        for (int i = 0; i < 7; i++) {
+            int c = solidQuads[i];
+            if (c < 0 || c > 0xFFFF) {
+                throw new IllegalStateException("Nvidium: solid quad count " + c + " for facing " + i + " does not fit the split record");
+            }
+            w[i >> 1] |= c << ((i & 1) * 16);
+        }
+        w[3] |= SPLIT_RECORD_MAGIC << 16;
+        for (int i = 0; i < 4; i++) {
+            MemoryUtil.memPutInt(dst + i * 4L, w[i]);
+        }
+        MemoryUtil.memSet(dst + 16, 0, DST_QUAD - 16);
+    }
+
+    /**
+     * As above; with {@code splitRecord} a split record (see {@link #writeSplitRecord}) is appended after the opaque quads,
+     * and {@code outBytes} must include its 64 B slot. The returned quad count includes the record slot.
+     */
+    public static int packageSection(long outPtr, long outBytes, short[] outOffsets,
+                                     long[] trPtr, int[] trCount,
+                                     long[] solidPtr, int[] solidCount,
+                                     long[] cutoutPtr, int[] cutoutCount,
+                                     float cpx, float cpy, float cpz,
+                                     boolean separateAo, Vector3i min, Vector3i max, boolean splitRecord) {
         int offset = 0;
 
         if (trPtr != null) {
@@ -228,15 +301,25 @@ public final class XhfpRepacker {
 
         outOffsets[7] = (short) offset;
 
+        int[] solidQuads = new int[7];
         for (int i = 0; i < 7; i++) {
             int poff = offset;
             if (solidPtr != null) {
                 offset = copyRange(solidPtr[i], solidCount[i] / 4, outPtr, offset, separateAo, min, max);
             }
+            solidQuads[i] = offset - poff;
             if (cutoutPtr != null) {
                 offset = copyRange(cutoutPtr[i], cutoutCount[i] / 4, outPtr, offset, separateAo, min, max);
             }
             outOffsets[i] = (short) (offset - poff);
+        }
+
+        if (splitRecord) {
+            if ((long) (offset + 1) * DST_QUAD > outBytes) {
+                throw new IllegalStateException("Nvidium: Iris repack has no room for the split record (" + offset + " quads, " + outBytes + " bytes)");
+            }
+            writeSplitRecord(outPtr + (long) offset * DST_QUAD, solidQuads);
+            offset++;
         }
 
         if ((long) offset * DST_QUAD != outBytes) {

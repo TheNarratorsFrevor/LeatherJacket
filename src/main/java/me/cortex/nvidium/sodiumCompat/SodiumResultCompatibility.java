@@ -302,6 +302,13 @@ public class SodiumResultCompatibility {
             cpz *= len;
         }
 
+        //Solid/cutout split metadata (header.y bits 26-27 + trailing record for mixed sections), see XhfpRepacker.SPLIT_*
+        int splitClass = XhfpRepacker.splitClass(solidCount, cutoutCount);
+        totalQuads += XhfpRepacker.splitRecordQuads(splitClass);
+        if (totalQuads * XhfpRepacker.DST_QUAD > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Nvidium: Iris section geometry too large (" + totalQuads + " quads)");
+        }
+
         int outBytes = (int) (totalQuads * XhfpRepacker.DST_QUAD);
         var output = new NativeBuffer(outBytes);
         var offsets = new short[8];
@@ -310,14 +317,14 @@ public class SodiumResultCompatibility {
         try {
             XhfpRepacker.packageSection(MemoryUtil.memAddress(output.getDirectBuffer()), outBytes, offsets,
                     trPtr, trCount, solidPtr, solidCount, cutoutPtr, cutoutCount,
-                    cpx, cpy, cpz, separateAo, min, max);
+                    cpx, cpy, cpz, separateAo, min, max, splitClass == XhfpRepacker.SPLIT_MIXED);
         } catch (RuntimeException e) {
             output.free();
             throw e;
         }
 
         Vector3i size = clampBounds(min, max);
-        return new RepackagedSectionOutput((int) totalQuads, output, offsets, min, size);
+        return new RepackagedSectionOutput((int) totalQuads, output, offsets, min, size, splitClass);
     }
 
     /** Checks the mesh really is XHFP (40 B stride) and that its ranges lie in the buffer. Returns its quad count. */
