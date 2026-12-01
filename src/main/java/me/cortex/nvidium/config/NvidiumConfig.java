@@ -7,11 +7,13 @@ import me.cortex.nvidium.Nvidium;
 import me.cortex.nvidium.iris.IrisMode;
 import net.fabricmc.loader.api.FabricLoader;
 
-import java.io.FileReader;
 import java.io.IOException;
+import java.io.Reader;
 import java.lang.reflect.Modifier;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 
 public class NvidiumConfig {
     //The options
@@ -28,14 +30,39 @@ public class NvidiumConfig {
 
     public StatisticsLoggingLevel statistics_level = StatisticsLoggingLevel.NONE;
 
-    //Perf contract (owner: D). Per-pass glGetError drains only when on; otherwise a heartbeat every 256 frames.
+    //---- Shaderpack (Iris mode) performance options. Read live every frame unless noted. ----
+    //Safe (no visual change):
+    /** Per-section Iris shadow frustum cull (same test Sodium+Iris uses). Runtime flag in the shadow cull block. */
+    public boolean shadow_section_cull = true;
+    /** Solid quads via the Iris SOLID program (no injected alpha discard), gbuffer and shadow. Needs a program
+     *  rebuild (done on apply). Auto-skipped per pack when the patched solid FS has discard/gl_FragDepth. */
+    public boolean iris_split_solid = true;
+    /** Per-pass glGetError drains in Iris mode. Off: only a heartbeat check every ~256 frames. */
     public boolean debug_gl_errors = false;
+    //Opt-in (may change how shadows look):
+    /** Light-space XY clip of shadow sections against the pack's shadow square. */
+    public boolean shadow_clip_xy = false;
+    /** Slack factor for shadow_clip_xy (1.0 = exact square). */
+    public float shadow_clip_slack = 1.10f;
+    /** Drop light-facing axis faces in the shadow pass (wave 2). */
+    public boolean shadow_light_face_cull = false;
+    /** Caps shadow terrain to a camera-centred box of this many chunks; 0 = off. */
+    public int shadow_distance_cap = 0;
+    /** Light-space occlusion cull of shadow sections (experimental, wave 2). */
+    public boolean shadow_occlusion_cull = false;
+    /** Depth prepass for gbuffer opaque terrain (experimental, wave 2). */
+    public boolean depth_prepass = false;
+
+    public static final float SHADOW_CLIP_SLACK_MIN = 1.0f;
+    public static final float SHADOW_CLIP_SLACK_MAX = 2.0f;
+    public static final int SHADOW_DISTANCE_CAP_MAX = 32;
 
 
     private static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
             .setPrettyPrinting()
-            .excludeFieldsWithModifiers(Modifier.PRIVATE)
+            //Also exclude static/transient (this call replaces Gson's default STATIC|TRANSIENT exclusion)
+            .excludeFieldsWithModifiers(Modifier.PRIVATE, Modifier.STATIC, Modifier.TRANSIENT)
             .create();
 
     private NvidiumConfig() {}
@@ -54,22 +81,49 @@ public class NvidiumConfig {
         }
         return this.translucency_sorting_level;
     }
+    /** shadow_distance_cap in blocks, or +inf when off. */
+    public float shadowDistanceCapBlocks() {
+        int c = this.shadow_distance_cap;
+        return c <= 0 ? Float.POSITIVE_INFINITY : c * 16.0f;
+    }
+
+    /** Clamps values a hand-edited (or older) config file could get wrong; missing fields keep their defaults. */
+    private NvidiumConfig sanitize() {
+        if (this.translucency_sorting_level == null) this.translucency_sorting_level = TranslucencySortingLevel.QUADS;
+        if (this.statistics_level == null) this.statistics_level = StatisticsLoggingLevel.NONE;
+        if (!(this.shadow_clip_slack >= SHADOW_CLIP_SLACK_MIN)) this.shadow_clip_slack = Float.isNaN(this.shadow_clip_slack) ? 1.10f : SHADOW_CLIP_SLACK_MIN;
+        if (this.shadow_clip_slack > SHADOW_CLIP_SLACK_MAX) this.shadow_clip_slack = SHADOW_CLIP_SLACK_MAX;
+        this.shadow_distance_cap = Math.max(0, Math.min(SHADOW_DISTANCE_CAP_MAX, this.shadow_distance_cap));
+        return this;
+    }
+
     public static NvidiumConfig loadOrCreate() {
         var path = getConfigPath();
         if (Files.exists(path)) {
-            try (FileReader reader = new FileReader(path.toFile())) {
-                return GSON.fromJson(reader, NvidiumConfig.class);
-            } catch (IOException e) {
-                Nvidium.LOGGER.error("Could not parse config", e);
+            try (Reader reader = Files.newBufferedReader(path)) {
+                NvidiumConfig cfg = GSON.fromJson(reader, NvidiumConfig.class);
+                if (cfg != null) {
+                    return cfg.sanitize();
+                }
+                Nvidium.LOGGER.warn("Config file is empty, using defaults");
+            } catch (IOException | RuntimeException e) {//RuntimeException: JsonSyntaxException etc., never crash on a bad file
+                Nvidium.LOGGER.error("Could not parse config, using defaults", e);
             }
         }
         return new NvidiumConfig();
     }
 
     public void save() {
-        //Unsafe, todo: fixme! needs to be atomic!
+        this.sanitize();
+        Path path = getConfigPath();
+        Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
         try {
-            Files.writeString(getConfigPath(), GSON.toJson(this));
+            Files.writeString(tmp, GSON.toJson(this));
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             Nvidium.LOGGER.error("Failed to write config file", e);
         }
