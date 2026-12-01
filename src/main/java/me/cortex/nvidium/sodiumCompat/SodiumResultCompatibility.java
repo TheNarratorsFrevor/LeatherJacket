@@ -3,6 +3,7 @@ package me.cortex.nvidium.sodiumCompat;
 import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.longs.LongArrays;
 import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.iris.IrisMode;
 import me.jellysquid.mods.sodium.client.model.quad.properties.ModelQuadFacing;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
@@ -16,6 +17,9 @@ import org.lwjgl.system.MemoryUtil;
 public class SodiumResultCompatibility {
 
     public static RepackagedSectionOutput repackage(ChunkBuildOutput result) {
+        if (IrisMode.extendedFormat) {
+            return repackageXhfp(result, IrisMode.separateAo);
+        }
         int formatSize = 16;
         int geometryBytes = result.meshes.values().stream().mapToInt(a->a.getVertexData().getLength()).sum();
         var output = new NativeBuffer(geometryBytes);
@@ -244,5 +248,141 @@ public class SodiumResultCompatibility {
         max.x = (int) Math.max(max.x, Math.ceil(x));
         max.y = (int) Math.max(max.y, Math.ceil(y));
         max.z = (int) Math.max(max.z, Math.ceil(z));
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Iris mode (synthesis §5.1): source is Iris's 40 byte XHFP format, output is the 16 byte "A -> B" contract record.
+    // The vanilla path above is intentionally left untouched.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private static volatile boolean loggedXhfp = false;
+
+    public static RepackagedSectionOutput repackageXhfp(ChunkBuildOutput result, boolean separateAo) {
+        if (!loggedXhfp) {
+            loggedXhfp = true;
+            Nvidium.LOGGER.info("Nvidium: repacking Iris XHFP (40 B) chunk geometry into the Iris-mode 16 B format (separateAo=" + separateAo + ")");
+        }
+
+        var translucent = result.meshes.get(DefaultTerrainRenderPasses.TRANSLUCENT);
+        var solid = result.meshes.get(DefaultTerrainRenderPasses.SOLID);
+        var cutout = result.meshes.get(DefaultTerrainRenderPasses.CUTOUT);
+
+        //Validate every mesh (including any pass we don't consume, which would otherwise be silently dropped)
+        long totalQuads = 0;
+        for (var entry : result.meshes.entrySet()) {
+            var mesh = entry.getValue();
+            if (mesh == null) continue;
+            long quads = validateXhfpMesh(entry.getKey(), mesh);
+            if (mesh == translucent || mesh == solid || mesh == cutout) {
+                totalQuads += quads;
+            }
+        }
+        if (totalQuads * XhfpRepacker.DST_QUAD > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Nvidium: Iris section geometry too large (" + totalQuads + " quads)");
+        }
+
+        long[] trPtr = null, solidPtr = null, cutoutPtr = null;
+        int[] trCount = null, solidCount = null, cutoutCount = null;
+        if (translucent != null) { trPtr = new long[7]; trCount = new int[7]; fillRanges(translucent, trPtr, trCount); }
+        if (solid != null) { solidPtr = new long[7]; solidCount = new int[7]; fillRanges(solid, solidPtr, solidCount); }
+        if (cutout != null) { cutoutPtr = new long[7]; cutoutCount = new int[7]; fillRanges(cutout, cutoutPtr, cutoutCount); }
+
+        var cameraPos = MinecraftClient.getInstance().gameRenderer.getCamera().getPos();
+        float cpx = (float) (cameraPos.x - (result.render.getChunkX()<<4));
+        float cpy = (float) (cameraPos.y - (result.render.getChunkY()<<4));
+        float cpz = (float) (cameraPos.z - (result.render.getChunkZ()<<4));
+        {//Same projection as the vanilla path
+            float len = (float) Math.sqrt(cpx*cpx + cpy*cpy + cpz*cpz);
+            cpx *= 1/len;
+            cpy *= 1/len;
+            cpz *= 1/len;
+            len = Math.min(len, 32);
+            cpx *= len;
+            cpy *= len;
+            cpz *= len;
+        }
+
+        int outBytes = (int) (totalQuads * XhfpRepacker.DST_QUAD);
+        var output = new NativeBuffer(outBytes);
+        var offsets = new short[8];
+        var min = new Vector3i(2000);
+        var max = new Vector3i(-2000);
+        try {
+            XhfpRepacker.packageSection(MemoryUtil.memAddress(output.getDirectBuffer()), outBytes, offsets,
+                    trPtr, trCount, solidPtr, solidCount, cutoutPtr, cutoutCount,
+                    cpx, cpy, cpz, separateAo, min, max);
+        } catch (RuntimeException e) {
+            output.free();
+            throw e;
+        }
+
+        Vector3i size = clampBounds(min, max);
+        return new RepackagedSectionOutput((int) totalQuads, output, offsets, min, size);
+    }
+
+    /** Checks the mesh really is XHFP (40 B stride) and that its ranges lie in the buffer. Returns its quad count. */
+    private static long validateXhfpMesh(Object pass, me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionMeshParts mesh) {
+        long bytes = mesh.getVertexData().getLength();
+        long vertices = 0;
+        var ranges = mesh.getVertexRanges();
+        for (int i = 0; i < ranges.length; i++) {
+            var part = ranges[i];
+            if (part == null) continue;
+            if (part.vertexCount() < 0 || part.vertexStart() < 0 || (part.vertexCount() & 3) != 0) {
+                throw new IllegalStateException("Nvidium: invalid vertex range in Iris chunk mesh (pass " + pass + ", facing " + i
+                        + ", start " + part.vertexStart() + ", count " + part.vertexCount() + ")");
+            }
+            if (((long) part.vertexStart() + part.vertexCount()) * XhfpRepacker.SRC_STRIDE > bytes) {
+                throw new IllegalStateException("Nvidium: Iris chunk mesh vertex range exceeds its buffer (pass " + pass + ", facing " + i
+                        + ", start " + part.vertexStart() + ", count " + part.vertexCount() + ", buffer " + bytes + " B)");
+            }
+            if (i >= 7 && part.vertexCount() != 0) {
+                throw new IllegalStateException("Nvidium: unexpected vertex range for facing index " + i + " in Iris chunk mesh");
+            }
+            vertices += part.vertexCount();
+        }
+        if (vertices * XhfpRepacker.SRC_STRIDE != bytes) {
+            String stride = vertices == 0 ? "n/a (0 vertices)" : String.valueOf((double) bytes / vertices);
+            throw new IllegalStateException("Nvidium: Iris mode expects Iris's XHFP chunk vertex format (" + XhfpRepacker.SRC_STRIDE
+                    + " B/vertex) but a section mesh (pass " + pass + ") has " + bytes + " B for " + vertices + " vertices (stride "
+                    + stride + "). IrisMode.extendedFormat does not match the format Sodium's chunk builder was created with.");
+        }
+        return vertices / 4;
+    }
+
+    private static void fillRanges(me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionMeshParts mesh, long[] ptrs, int[] counts) {
+        long base = MemoryUtil.memAddress(mesh.getVertexData().getDirectBuffer());
+        var ranges = mesh.getVertexRanges();
+        for (int i = 0; i < 7 && i < ranges.length; i++) {
+            var part = ranges[i];
+            if (part != null) {
+                ptrs[i] = base + (long) part.vertexStart() * XhfpRepacker.SRC_STRIDE;
+                counts[i] = part.vertexCount();
+            }
+        }
+    }
+
+    //Same clamping as the vanilla repackage()
+    private static Vector3i clampBounds(Vector3i min, Vector3i max) {
+        min.x = Math.max(min.x, 0);
+        min.y = Math.max(min.y, 0);
+        min.z = Math.max(min.z, 0);
+        min.x = Math.min(min.x, 15);
+        min.y = Math.min(min.y, 15);
+        min.z = Math.min(min.z, 15);
+
+        max.x = Math.min(max.x, 16);
+        max.y = Math.min(max.y, 16);
+        max.z = Math.min(max.z, 16);
+        max.x = Math.max(max.x, 0);
+        max.y = Math.max(max.y, 0);
+        max.z = Math.max(max.z, 0);
+
+        Vector3i size = new Vector3i(max.x - min.x - 1, max.y - min.y - 1, max.z - min.z - 1);
+
+        size.x = Math.min(15, Math.max(size.x, 0));
+        size.y = Math.min(15, Math.max(size.y, 0));
+        size.z = Math.min(15, Math.max(size.z, 0));
+        return size;
     }
 }
