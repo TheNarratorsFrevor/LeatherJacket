@@ -1,18 +1,471 @@
 package me.cortex.nvidium.iris;
 
-/** CONTRACT (owner: Iris glue agent D). Program set for the current Iris pipeline, cached by
- *  (SodiumTerrainPipeline identity, PipelineManager.getVersionCounterForSodiumShaderReload()). */
-public class IrisTerrainPrograms {
-    /** @return programs for the current pipeline, or null if Iris has no SodiumTerrainPipeline right now (transient).
-     *  @throws UnsupportedPackException if the pack can't be supported (caller blacklists via IrisCompat). */
-    public static IrisTerrainPrograms current() throws UnsupportedPackException { return null; }
-    /** Delete all cached GL programs (world renderer teardown). */
-    public static void deleteAll() {}
+import me.cortex.nvidium.Nvidium;
+import me.cortex.nvidium.config.StatisticsLoggingLevel;
+import me.cortex.nvidium.config.TranslucencySortingLevel;
+import me.cortex.nvidium.iris.IrisTerrainProgram.Kind;
+import me.jellysquid.mods.sodium.client.gl.shader.ShaderConstants;
+import me.jellysquid.mods.sodium.client.gl.shader.ShaderParser;
+import net.coderbot.iris.Iris;
+import net.coderbot.iris.gl.framebuffer.GlFramebuffer;
+import net.coderbot.iris.pipeline.SodiumTerrainPipeline;
+import org.lwjgl.opengl.GL11C;
+import org.lwjgl.opengl.GL20C;
+import org.lwjgl.opengl.NVMeshShader;
 
-    public IrisTerrainProgram opaque() { throw new UnsupportedOperationException(); }
-    public IrisTerrainProgram translucent() { throw new UnsupportedOperationException(); }
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/** CONTRACT (owner: Iris glue agent D). Program set for the current Iris pipeline, cached by
+ *  (SodiumTerrainPipeline identity, PipelineManager.getVersionCounterForSodiumShaderReload()).
+ *  Render thread only. */
+public class IrisTerrainPrograms {
+    private static final String TASK_OPAQUE = "nvidium:terrain/iris/task.glsl";
+    private static final String TASK_TRANSLUCENT = "nvidium:terrain/iris/translucent_task.glsl";
+    private static final String MESH_LAYOUT = "nvidium:terrain/iris/mesh_layout.glsl";
+    private static final String MESH_WRAPPER = "nvidium:terrain/iris/mesh_wrapper.glsl";
+
+    /** Spec minimum for GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV. */
+    private static final int MIN_MESH_MEMORY = 16384;
+
+    // ---- cache ----
+    private static SodiumTerrainPipeline cachedStp = null;
+    private static int cachedVersion = Integer.MIN_VALUE;
+    private static IrisTerrainPrograms cached = null;
+    private static UnsupportedPackException cachedFailure = null;
+    private static boolean warnedNoPipeline = false;
+    private static int maxMeshMemory = -1;
+
+    /** @return programs for the current pipeline, or null if Iris has no SodiumTerrainPipeline right now (transient).
+     *  @throws UnsupportedPackException if the pack can't be supported (caller blacklists via IrisCompat). The failure is
+     *  cached for the same (pipeline, version) key, so calling again just rethrows without recompiling. */
+    public static IrisTerrainPrograms current() throws UnsupportedPackException {
+        SodiumTerrainPipeline stp = IrisCompat.currentTerrainPipeline();
+        if (stp == null) {
+            if (!warnedNoPipeline) {
+                warnedNoPipeline = true;
+                Nvidium.LOGGER.info("[Nvidium/Iris] No Iris SodiumTerrainPipeline available yet; skipping terrain draws until it exists");
+            }
+            return null;
+        }
+        warnedNoPipeline = false;
+        int version = Iris.getPipelineManager().getVersionCounterForSodiumShaderReload();
+
+        if (stp == cachedStp && version == cachedVersion) {
+            if (cachedFailure != null) throw cachedFailure;
+            if (cached != null) return cached;
+        }
+
+        deleteAll();
+        cachedStp = stp;
+        cachedVersion = version;
+        long start = System.nanoTime();
+        try {
+            cached = build(stp);
+            Nvidium.LOGGER.info("[Nvidium/Iris] Built Iris terrain programs for pack '{}' in {} ms (opaque {} quads/meshlet, translucent {}, shadow {})",
+                    Iris.getCurrentPackName(), (System.nanoTime() - start) / 1_000_000,
+                    cached.opaque.quadsPerMeshlet(), cached.translucent.quadsPerMeshlet(),
+                    cached.shadowOpaque != null || cached.shadowTranslucent != null ? "yes" : "no");
+            return cached;
+        } catch (UnsupportedPackException e) {
+            cachedFailure = e;
+            throw e;
+        } catch (Throwable t) {
+            UnsupportedPackException e = new UnsupportedPackException("unexpected error while building Iris terrain programs: " + t, t);
+            IrisDebugDump.write("unexpected", "log", IrisDebugDump.stackTrace(t));
+            cachedFailure = e;
+            throw e;
+        } finally {
+            drainGlErrors("program build");
+        }
+    }
+
+    /** Delete all cached GL programs (world renderer teardown). The next {@link #current()} rebuilds. */
+    public static void deleteAll() {
+        if (cached != null) {
+            cached.deletePrograms();
+        }
+        cached = null;
+        cachedFailure = null;
+        cachedStp = null;
+        cachedVersion = Integer.MIN_VALUE;
+    }
+
+    // ---- instance ----
+    private final IrisTerrainProgram opaque;
+    private final IrisTerrainProgram translucent;
+    private final IrisTerrainProgram shadowOpaque;
+    private final IrisTerrainProgram shadowTranslucent;
+
+    private IrisTerrainPrograms(IrisTerrainProgram opaque, IrisTerrainProgram translucent,
+                                IrisTerrainProgram shadowOpaque, IrisTerrainProgram shadowTranslucent) {
+        this.opaque = opaque;
+        this.translucent = translucent;
+        this.shadowOpaque = shadowOpaque;
+        this.shadowTranslucent = shadowTranslucent;
+    }
+
+    public IrisTerrainProgram opaque() { return opaque; }
+    public IrisTerrainProgram translucent() { return translucent; }
     /** null when the pack has no shadow pass. */
-    public IrisTerrainProgram shadowOpaque() { return null; }
+    public IrisTerrainProgram shadowOpaque() { return shadowOpaque; }
     /** null when the pack has no shadow pass. */
-    public IrisTerrainProgram shadowTranslucent() { return null; }
+    public IrisTerrainProgram shadowTranslucent() { return shadowTranslucent; }
+
+    private void deletePrograms() {
+        for (IrisTerrainProgram p : new IrisTerrainProgram[]{opaque, translucent, shadowOpaque, shadowTranslucent}) {
+            if (p != null) {
+                try {
+                    p.delete();
+                } catch (Throwable t) {
+                    Nvidium.LOGGER.warn("[Nvidium/Iris] Failed to delete program", t);
+                }
+            }
+        }
+    }
+
+    // ---- building ----
+
+    private static String opt(Optional<String> o) {
+        return o == null ? null : o.orElse(null);
+    }
+
+    private static IrisTerrainPrograms build(SodiumTerrainPipeline stp) {
+        // When Nvidium renders, Iris's IrisChunkProgramOverrides never runs, so the patched sources don't exist yet.
+        // The ChunkVertexType argument is unused by Iris 1.6.11.
+        stp.patchShaders(null);
+
+        // ---- framebuffer checks (occlusion culling needs the depth attachment) ----
+        checkFramebuffer("terrain solid", stp.getTerrainSolidFramebuffer());
+        checkFramebuffer("translucent", stp.getTranslucentFramebuffer());
+
+        boolean shadow = stp.hasShadowPass();
+
+        // ---- geometry shader checks (any pass Nvidium draws) ----
+        if (opt(stp.getTerrainCutoutGeometryShaderSource()) != null) {
+            throw new UnsupportedPackException("shaderpack uses a geometry shader for terrain (gbuffers_terrain / cutout)");
+        }
+        if (opt(stp.getTranslucentGeometryShaderSource()) != null) {
+            throw new UnsupportedPackException("shaderpack uses a geometry shader for translucent terrain (gbuffers_water)");
+        }
+        if (shadow && opt(stp.getShadowGeometryShaderSource()) != null) {
+            throw new UnsupportedPackException("shaderpack uses a geometry shader in the shadow pass");
+        }
+
+        List<IrisTerrainProgram> built = new ArrayList<>(4);
+        try {
+            IrisTerrainProgram opaque = buildProgram(stp, Kind.OPAQUE,
+                    require(stp.getTerrainCutoutVertexShaderSource(), "terrain cutout vertex"),
+                    require(stp.getTerrainCutoutFragmentShaderSource(), "terrain cutout fragment"));
+            built.add(opaque);
+            IrisTerrainProgram translucent = buildProgram(stp, Kind.TRANSLUCENT,
+                    require(stp.getTranslucentVertexShaderSource(), "translucent vertex"),
+                    require(stp.getTranslucentFragmentShaderSource(), "translucent fragment"));
+            built.add(translucent);
+
+            IrisTerrainProgram shadowOpaque = null, shadowTranslucent = null;
+            String shadowVs = shadow ? opt(stp.getShadowVertexShaderSource()) : null;
+            if (shadowVs != null) {
+                if (stp.getShadowFramebuffer() == null) {
+                    throw new UnsupportedPackException("shaderpack has a shadow pass but no shadow framebuffer");
+                }
+                // Iris returns no program (and Sodium's would be used) when a stage is missing; mirror that with null.
+                String shadowCutoutFs = opt(stp.getShadowCutoutFragmentShaderSource());
+                String shadowFs = opt(stp.getShadowFragmentShaderSource());
+                if (shadowCutoutFs != null) {
+                    shadowOpaque = buildProgram(stp, Kind.SHADOW_OPAQUE, shadowVs, shadowCutoutFs);
+                    built.add(shadowOpaque);
+                }
+                if (shadowFs != null) {
+                    shadowTranslucent = buildProgram(stp, Kind.SHADOW_TRANSLUCENT, shadowVs, shadowFs);
+                    built.add(shadowTranslucent);
+                }
+            } else if (shadow) {
+                Nvidium.LOGGER.warn("[Nvidium/Iris] Iris reports a shadow pass but there is no shadow vertex shader; terrain will not cast shadows");
+            }
+            return new IrisTerrainPrograms(opaque, translucent, shadowOpaque, shadowTranslucent);
+        } catch (Throwable t) {
+            for (IrisTerrainProgram p : built) {
+                try {
+                    p.delete();
+                } catch (Throwable ignored) {
+                }
+            }
+            throw t;
+        }
+    }
+
+    private static void checkFramebuffer(String name, GlFramebuffer fb) {
+        if (fb == null) {
+            throw new UnsupportedPackException("Iris has no " + name + " framebuffer");
+        }
+        if (!fb.hasDepthAttachment()) {
+            throw new UnsupportedPackException("Iris " + name + " framebuffer has no depth attachment (Nvidium occlusion culling needs depth)");
+        }
+    }
+
+    private static String require(Optional<String> src, String what) {
+        String s = opt(src);
+        if (s == null) {
+            throw new UnsupportedPackException("Iris produced no " + what + " shader source");
+        }
+        return s;
+    }
+
+    private static IrisTerrainProgram buildProgram(SodiumTerrainPipeline stp, Kind kind, String vs, String fs) {
+        MeshShaderConverter.Result conv;
+        try {
+            conv = MeshShaderConverter.convert(vs, fs);
+            if (conv == null || conv.body() == null || conv.fragment() == null) {
+                throw new UnsupportedPackException("converter returned no result");
+            }
+        } catch (Throwable t) {
+            IrisDebugDump.write(kind.id, "iris.vsh", vs);
+            IrisDebugDump.write(kind.id, "iris.fsh", fs);
+            IrisDebugDump.write(kind.id, "log", "Mesh shader conversion failed for " + kind.id + ":\n" + IrisDebugDump.stackTrace(t));
+            throw new UnsupportedPackException(kind.id + ": mesh shader conversion failed: " + t.getMessage(), t);
+        }
+
+        int quads = pickQuadsPerMeshlet(kind, conv.outputSlots());
+        int program;
+        try {
+            program = compileAndLink(kind, vs, fs, conv, quads);
+        } catch (CompileFailure f) {
+            if (quads == 8 && f.retryWithFewerQuads) {
+                Nvidium.LOGGER.warn("[Nvidium/Iris] {} failed to build with 8 quads/meshlet, retrying with 4", kind.id);
+                try {
+                    quads = 4;
+                    program = compileAndLink(kind, vs, fs, conv, quads);
+                } catch (CompileFailure f2) {
+                    throw new UnsupportedPackException(kind.id + ": " + f2.getMessage() + " (also failed with 8 quads/meshlet: " + f.getMessage() + ")");
+                }
+            } else {
+                throw new UnsupportedPackException(kind.id + ": " + f.getMessage());
+            }
+        }
+
+        try {
+            return new IrisTerrainProgram(kind, program, quads, stp);
+        } catch (Throwable t) {
+            GL20C.glDeleteProgram(program);
+            IrisDebugDump.write(kind.id, "log", "Iris uniform/sampler setup failed for " + kind.id + ":\n" + IrisDebugDump.stackTrace(t));
+            throw new UnsupportedPackException(kind.id + ": Iris uniform/sampler setup failed: " + t, t);
+        }
+    }
+
+    // ---- meshlet sizing (§4.4) ----
+
+    private static int maxMeshMemory() {
+        if (maxMeshMemory < 0) {
+            int v = 0;
+            try {
+                v = GL11C.glGetInteger(NVMeshShader.GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV);
+            } catch (Throwable t) {
+                Nvidium.LOGGER.warn("[Nvidium/Iris] Querying GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV failed", t);
+            }
+            drainGlErrors("GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV query");
+            if (v <= 0) {
+                Nvidium.LOGGER.warn("[Nvidium/Iris] GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV unavailable, assuming spec minimum {}", MIN_MESH_MEMORY);
+                v = MIN_MESH_MEMORY;
+            } else {
+                Nvidium.LOGGER.info("[Nvidium/Iris] GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV = {}", v);
+            }
+            maxMeshMemory = v;
+        }
+        return maxMeshMemory;
+    }
+
+    /** Mesh output memory for q quads: 4q vertices x (outSlots + gl_Position) vec4s + 2q triangles x 3 indices (4 B, conservative). */
+    static long meshMemoryBytes(int quads, int outputSlots) {
+        return (long) quads * 4 * (outputSlots + 1) * 16 + (long) quads * 2 * 3 * 4;
+    }
+
+    private static int pickQuadsPerMeshlet(Kind kind, int outputSlots) {
+        int slots = Math.max(outputSlots, 0);
+        int limit = maxMeshMemory();
+        for (int q : new int[]{8, 4}) {
+            if (meshMemoryBytes(q, slots) <= limit) {
+                if (q != 8) {
+                    Nvidium.LOGGER.info("[Nvidium/Iris] {} uses {} output slots; using {} quads/meshlet", kind.id, slots, q);
+                }
+                return q;
+            }
+        }
+        throw new UnsupportedPackException(kind.id + ": vertex shader outputs too many varyings (" + slots + " vec4 slots need "
+                + meshMemoryBytes(4, slots) + " bytes at 4 quads/meshlet, GPU limit is " + limit + ")");
+    }
+
+    // ---- source composition (contract "B <-> C: mesh shader composition") ----
+
+    /** Same defines as {@link me.cortex.nvidium.sodiumCompat.ShaderLoader}, except translucency sorting is capped at
+     *  SECTIONS (the Iris mesh wrapper has no per-quad GPU sort, synthesis §2.2). */
+    private static ShaderConstants.Builder baseDefines() {
+        var builder = ShaderConstants.builder();
+        if (Nvidium.IS_DEBUG) {
+            builder.add("DEBUG");
+        }
+        for (int i = 1; i <= Nvidium.config.statistics_level.ordinal(); i++) {
+            builder.add("STATISTICS_" + StatisticsLoggingLevel.values()[i].name());
+        }
+        int sortCap = Math.min(Nvidium.config.translucency_sorting_level.ordinal(), TranslucencySortingLevel.SECTIONS.ordinal());
+        for (int i = 1; i <= sortCap; i++) {
+            builder.add("TRANSLUCENCY_SORTING_" + TranslucencySortingLevel.values()[i].name());
+        }
+        return builder;
+    }
+
+    private static void addNvdDefines(ShaderConstants.Builder b, Kind kind, int quads) {
+        b.add("NVD_QUADS_PER_MESHLET", Integer.toString(quads));
+        if (kind.translucent) b.add("NVD_TRANSLUCENT");
+        if (kind.shadow) b.add("NVD_SHADOW");
+    }
+
+    static String composeTask(Kind kind, int quads) {
+        var b = baseDefines();
+        addNvdDefines(b, kind, quads);
+        return ShaderParser.parseShader("#import <" + (kind.translucent ? TASK_TRANSLUCENT : TASK_OPAQUE) + ">", b.build());
+    }
+
+    static String composeMesh(Kind kind, int quads, MeshShaderConverter.Result conv) {
+        StringBuilder sb = new StringBuilder(conv.body().length() + 16384);
+        // 1. header + pack extensions
+        sb.append("#version 460 core\n");
+        sb.append("#extension GL_NV_mesh_shader : require\n");
+        sb.append("#extension GL_NV_gpu_shader5 : require\n");
+        if (conv.extensions() != null) {
+            for (String ext : conv.extensions()) {
+                if (ext == null) continue;
+                String line = ext.strip();
+                if (!line.isEmpty()) sb.append(line).append('\n');
+            }
+        }
+        // 2. NVD_* defines (reserved prefix, safe ahead of pack code)
+        var nvd = ShaderConstants.builder();
+        addNvdDefines(nvd, kind, quads);
+        appendLines(sb, nvd.build().getDefineStrings());
+        // 3. mesh layout
+        appendLines(sb, ShaderParser.parseShader("#import <" + MESH_LAYOUT + ">"));
+        // 4. converted pack vertex code
+        sb.append(conv.body());
+        if (!conv.body().endsWith("\n")) sb.append('\n');
+        // 5. Nvidium's generic defines (DEBUG, STATISTICS_*, TRANSLUCENCY_SORTING_*) only AFTER the pack code so they
+        //    can't rewrite pack identifiers, then the wrapper (+ its #imports) which defines main().
+        appendLines(sb, baseDefines().build().getDefineStrings());
+        appendLines(sb, ShaderParser.parseShader("#import <" + MESH_WRAPPER + ">"));
+        return sb.toString();
+    }
+
+    private static void appendLines(StringBuilder sb, List<String> lines) {
+        for (String l : lines) {
+            sb.append(l).append('\n');
+        }
+    }
+
+    // ---- compile / link ----
+
+    private static final class CompileFailure extends Exception {
+        final boolean retryWithFewerQuads;
+
+        CompileFailure(String msg, boolean retryWithFewerQuads) {
+            super(msg);
+            this.retryWithFewerQuads = retryWithFewerQuads;
+        }
+    }
+
+    private static int compileAndLink(Kind kind, String irisVs, String irisFs, MeshShaderConverter.Result conv, int quads) throws CompileFailure {
+        String name = kind.id + "-q" + quads;
+        String task, mesh;
+        try {
+            task = composeTask(kind, quads);
+            mesh = composeMesh(kind, quads, conv);
+        } catch (Throwable t) {
+            IrisDebugDump.write(name, "log", "Failed to load/compose Nvidium Iris shader sources:\n" + IrisDebugDump.stackTrace(t));
+            throw new CompileFailure("failed to compose shader sources: " + t, false);
+        }
+        String frag = conv.fragment();
+
+        StringBuilder log = new StringBuilder();
+        log.append("Nvidium Iris program '").append(kind.id).append("' (NVD_QUADS_PER_MESHLET=").append(quads)
+                .append(", output slots=").append(conv.outputSlots()).append(")\n");
+
+        int ts = compileShader(NVMeshShader.GL_TASK_SHADER_NV, "task", task, log);
+        int ms = compileShader(NVMeshShader.GL_MESH_SHADER_NV, "mesh", mesh, log);
+        int fs = compileShader(GL20C.GL_FRAGMENT_SHADER, "fragment", frag, log);
+
+        if (ts == 0 || ms == 0 || fs == 0) {
+            for (int s : new int[]{ts, ms, fs}) if (s != 0) GL20C.glDeleteShader(s);
+            String failed = (ts == 0 ? "task " : "") + (ms == 0 ? "mesh " : "") + (fs == 0 ? "fragment " : "");
+            dump(name, task, mesh, frag, irisVs, irisFs, log.toString());
+            Nvidium.LOGGER.error("[Nvidium/Iris] {} shader compilation failed ({}), see {}\n{}", name, failed.trim(), IrisDebugDump.dir(), log);
+            throw new CompileFailure("shader compilation failed (" + failed.trim() + ")", ms == 0 && ts != 0 && fs != 0);
+        }
+
+        int program = GL20C.glCreateProgram();
+        GL20C.glAttachShader(program, ts);
+        GL20C.glAttachShader(program, ms);
+        GL20C.glAttachShader(program, fs);
+        GL20C.glLinkProgram(program);
+        GL20C.glDetachShader(program, ts);
+        GL20C.glDetachShader(program, ms);
+        GL20C.glDetachShader(program, fs);
+        GL20C.glDeleteShader(ts);
+        GL20C.glDeleteShader(ms);
+        GL20C.glDeleteShader(fs);
+
+        String linkLog = GL20C.glGetProgramInfoLog(program);
+        boolean linked = GL20C.glGetProgrami(program, GL20C.GL_LINK_STATUS) == GL11C.GL_TRUE;
+        log.append("=== link: ").append(linked ? "OK" : "FAILED").append('\n');
+        if (linkLog != null && !linkLog.isBlank()) log.append(linkLog).append('\n');
+
+        if (!linked) {
+            GL20C.glDeleteProgram(program);
+            dump(name, task, mesh, frag, irisVs, irisFs, log.toString());
+            Nvidium.LOGGER.error("[Nvidium/Iris] {} program link failed, see {}\n{}", name, IrisDebugDump.dir(), log);
+            throw new CompileFailure("program link failed", true);
+        }
+
+        if (Nvidium.IS_DEBUG) {
+            dump(name, task, mesh, frag, irisVs, irisFs, log.toString());
+        } else if (linkLog != null && !linkLog.isBlank()) {
+            Nvidium.LOGGER.info("[Nvidium/Iris] {} link log:\n{}", name, linkLog);
+        }
+        return program;
+    }
+
+    /** @return shader id, or 0 on failure (the shader is deleted). Appends status + info log to {@code log}. */
+    private static int compileShader(int type, String stage, String src, StringBuilder log) {
+        int shader = GL20C.glCreateShader(type);
+        if (shader == 0) {
+            log.append("=== ").append(stage).append(": glCreateShader failed\n");
+            return 0;
+        }
+        GL20C.glShaderSource(shader, src);
+        GL20C.glCompileShader(shader);
+        String info = GL20C.glGetShaderInfoLog(shader);
+        boolean ok = GL20C.glGetShaderi(shader, GL20C.GL_COMPILE_STATUS) == GL11C.GL_TRUE;
+        log.append("=== ").append(stage).append(": ").append(ok ? "OK" : "FAILED").append('\n');
+        if (info != null && !info.isBlank()) log.append(info).append('\n');
+        if (!ok) {
+            GL20C.glDeleteShader(shader);
+            return 0;
+        }
+        return shader;
+    }
+
+    private static void dump(String name, String task, String mesh, String frag, String irisVs, String irisFs, String log) {
+        IrisDebugDump.write(name, "task", task);
+        IrisDebugDump.write(name, "mesh", mesh);
+        IrisDebugDump.write(name, "frag", frag);
+        IrisDebugDump.write(name, "iris.vsh", irisVs);
+        IrisDebugDump.write(name, "iris.fsh", irisFs);
+        IrisDebugDump.write(name, "log", log);
+    }
+
+    private static void drainGlErrors(String where) {
+        int err, n = 0;
+        while ((err = GL11C.glGetError()) != GL11C.GL_NO_ERROR && n++ < 64) {
+            Nvidium.LOGGER.warn("[Nvidium/Iris] GL error 0x{} after {}", Integer.toHexString(err), where);
+        }
+    }
 }
