@@ -135,7 +135,8 @@ public class AsyncOcclusionTracker {
                 var type = section.getPendingUpdate();
                 if (type != null && section.getBuildCancellationToken() == null) {
                     var queue = outputRebuildQueue.get(type);
-                    if (queue.size() < type.getMaximumQueueSize()) {
+                    //Upstream 531bada: instantReschedule may already have queued this section
+                    if (queue.size() < type.getMaximumQueueSize() && !queue.contains(section)) {
                         ((IRenderSectionExtension) section).isSubmittedRebuild(true);
                         queue.add(section);
                     }

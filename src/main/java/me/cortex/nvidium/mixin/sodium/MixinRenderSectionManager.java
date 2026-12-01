@@ -234,8 +234,9 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
     private void instantReschedule(int x, int y, int z, boolean important, CallbackInfo ci, RenderSection section, ChunkUpdateType pendingUpdate) {
         if (Nvidium.IS_ENABLED && Nvidium.config.async_bfs) {
             var queue = rebuildLists.get(pendingUpdate);
-            //TODO:FIXME: this might result in the section being enqueued multiple times, if this gets executed, and the async search sees it at the exactly wrong moment
-            if (isSectionVisibleBfs(section) && queue.size() < pendingUpdate.getMaximumQueueSize()) {
+            //The async search can see the section at the wrong moment and queue it too; the contains() guard
+            //(upstream 531bada) stops the double enqueue (duplicate build/upload, NPE with translucency sorting upstream)
+            if (isSectionVisibleBfs(section) && queue.size() < pendingUpdate.getMaximumQueueSize() && !queue.contains(section)) {
                 ((IRenderSectionExtension)section).isSubmittedRebuild(true);
                 rebuildLists.get(pendingUpdate).add(section);
             }
