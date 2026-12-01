@@ -160,6 +160,18 @@ public final class IrisCompat {
         return stp != null && stp.hasShadowPass();
     }
 
+    /** The current pack set {@code frustum.culling=false} in shaders.properties (Iris then swaps in a NonCullingFrustum,
+     *  e.g. BSL with WORLD_CURVATURE). False when there is no pipeline or the query fails. */
+    public static boolean shouldDisableFrustumCulling() {
+        WorldRenderingPipeline wrp = currentPipeline();
+        if (wrp == null) return false;
+        try {
+            return wrp.shouldDisableFrustumCulling();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     static WorldRenderingPipeline currentPipeline() {
         try {
             return Iris.getPipelineManager().getPipelineNullable();

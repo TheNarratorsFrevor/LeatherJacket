@@ -42,7 +42,7 @@ layout(std140, binding=0) uniform SceneData {
     //Need to basicly go in order of alignment
     //align(16)
     mat4 MVP;
-    ivec4 chunkPosition;
+    ivec4 chunkPosition;//xyz = camera chunk; w = flags (main scene only, else 0): bit0 = no frustum/occlusion cull (Iris frustum.culling=false)
     vec4 subchunkOffset;
     vec4 fogColour;
 

@@ -97,6 +97,16 @@ On any compile/link/convert failure D dumps all stage sources + info logs to `<g
   the GPU metadata never points at decommitted geometry; no other main-camera state is touched.
 - Task shaders: shadow-mode culling is described in "Shadow culling (perf)" below; the legacy compile-time `NVD_SHADOW_CLIP_TEST` path is kept but never defined.
 
+## Main scene `chunkPosition.w` flags (scene offset 76)
+`SceneData.chunkPosition.w` (was always 0) carries flags in the MAIN scene only; the shadow and shadow-occlusion
+scenes write 0 there. bit0 = the Iris pack set `frustum.culling=false` (`WorldRenderingPipeline.shouldDisableFrustumCulling()`,
+e.g. BSL `WORLD_CURVATURE`); written per frame by `RenderPipeline.renderFrame0` in Iris mode. With bit0 set,
+`occlusion/region_raster` marks every listed region visible and `occlusion/section_raster` marks every non-empty
+section of a visible region visible (bit0 of its history), because the raster of flat boxes would hide terrain the pack
+bends into view. The CPU region test already passes everything then (Iris's NonCullingFrustum viewport). Per-face
+culling in the primary/temporal task modes is unchanged (Sodium+Iris does the same). Bits 1-31 are free; no Iris
+task/mesh shader reads `.w`.
+
 ## Shadow culling (perf, owner: B — `ShadowPass.java`, `iris/IrisShadowCullData.java`, `terrain/iris/task_shadow_cull.glsl`, `task_scene.glsl` offset 160)
 
 Two stages, both per shadow frame, both driven by runtime config (no program rebuild, no restart):

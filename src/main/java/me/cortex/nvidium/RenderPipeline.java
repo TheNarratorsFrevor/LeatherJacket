@@ -268,7 +268,8 @@ public class RenderPipeline {
                     .translate(delta)//Translate the subchunk position
                     .getToAddress(addr);
             addr += 4*4*4;
-            new Vector4i(chunkPos.x, chunkPos.y, chunkPos.z, 0).getToAddress(addr);//Chunk the camera is in//TODO: THIS
+            //Chunk the camera is in; w = flags (bit0: Iris pack disabled frustum culling, see occlusion/scene.glsl)
+            new Vector4i(chunkPos.x, chunkPos.y, chunkPos.z, iris && irisNoFrustumCull() ? 1 : 0).getToAddress(addr);
             addr += 16;
             new Vector4f(delta,0).getToAddress(addr);//Subchunk offset (note, delta is already negated)
             addr += 16;
@@ -481,6 +482,26 @@ public class RenderPipeline {
             MemoryUtil.memSet(upload, 0, 4*4);
             //glClearNamedBufferSubData(statisticsBuffer.getId(), GL_R32UI, 0, 4 * 4, GL_RED_INTEGER, GL_UNSIGNED_INT, new int[]{0});
         }
+    }
+
+    private boolean lastNoFrustumCull;
+
+    /**
+     * plan2 §1.5: the pack set {@code frustum.culling=false} (Iris then culls nothing on the CPU side, so the region
+     * frustum test already passes everything). Nvidium's region/section box raster is itself an implicit frustum and
+     * occlusion test on uncurved boxes, so terrain a pack bends into view (world curvature) would vanish; with this set
+     * the occlusion shaders mark every non-empty section of every listed region visible. Costs the occlusion cull's
+     * savings, only for such packs. Only called in Iris mode.
+     */
+    private boolean irisNoFrustumCull() {
+        boolean v = me.cortex.nvidium.iris.IrisCompat.shouldDisableFrustumCulling();
+        if (v != lastNoFrustumCull) {
+            lastNoFrustumCull = v;
+            Nvidium.LOGGER.info(v
+                    ? "[Nvidium/Iris] Shaderpack disables frustum culling (frustum.culling=false); occlusion culling of main terrain is off for it"
+                    : "[Nvidium/Iris] Shaderpack frustum culling back on; main terrain occlusion culling restored");
+        }
+        return v;
     }
 
     void enqueueRegionSort(int regionId) {
