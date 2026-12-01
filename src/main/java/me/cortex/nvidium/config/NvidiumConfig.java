@@ -28,6 +28,11 @@ public class NvidiumConfig {
 
     public StatisticsLoggingLevel statistics_level = StatisticsLoggingLevel.NONE;
 
+    //Iris mode: draw solid quads with the pack's solid program (no injected alpha discard) and cutout quads with the
+    // cutout program, in both the gbuffer and the shadow pass. Auto-skipped per pack when the solid fragment shader
+    // can discard or writes gl_FragDepth. Takes effect on the next frame (no reload needed).
+    public boolean iris_split_solid = true;
+
 
     private static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
