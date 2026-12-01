@@ -27,12 +27,18 @@ public final class MeshShaderConverter {
         if (irisPatchedVertex == null) throw new UnsupportedPackException("no vertex shader");
         if (irisPatchedFragment == null) throw new UnsupportedPackException("no fragment shader");
         try {
-            return MeshBodyBuilder.build(irisPatchedVertex, irisPatchedFragment);
+            return MeshBodyBuilder.build(irisPatchedVertex, irisPatchedFragment, reassociateMatrices());
         } catch (UnsupportedPackException e) {
             throw e;
         } catch (RuntimeException | LinkageError | StackOverflowError e) {
             throw new UnsupportedPackException("mesh shader conversion failed: " + e, e);
         }
+    }
+
+    /** Config iris_reassociate_matrices (plan2 §2.1); false when the config isn't loaded. */
+    private static boolean reassociateMatrices() {
+        var cfg = me.cortex.nvidium.Nvidium.config;
+        return cfg != null && cfg.iris_reassociate_matrices;
     }
 
     private MeshShaderConverter() {}

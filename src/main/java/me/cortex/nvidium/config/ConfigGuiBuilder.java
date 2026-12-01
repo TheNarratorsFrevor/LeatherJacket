@@ -184,7 +184,8 @@ public class ConfigGuiBuilder {
     }
 
     /** Shaderpack (Iris mode) performance options. All read live by the renderer (iris_split_solid is latched per
-     *  pass and builds its partner program lazily on first use, so it needs no program rebuild either). */
+     *  pass and builds its partner program lazily on first use, so it needs no program rebuild either), except
+     *  iris_reassociate_matrices, which is baked into the converted programs and rebuilds them on apply. */
     private static ImmutableList<OptionGroup> buildShaderPerfGroups() {
         OptionGroup safe = OptionGroup.createBuilder()
                 .add(tick("shadow_section_cull", OptionImpact.MEDIUM, true,
@@ -225,6 +226,11 @@ public class ConfigGuiBuilder {
                         (o, v) -> o.shadow_occlusion_cull = v, o -> o.shadow_occlusion_cull))
                 .add(tick("depth_prepass", OptionImpact.VARIES, DEPTH_PREPASS_AVAILABLE,
                         (o, v) -> o.depth_prepass = v, o -> o.depth_prepass))
+                //Baked into the converted pack VS: rebuild the Iris programs on apply (reloadShaders -> deleteAll)
+                .add(tick("iris_reassociate_matrices", OptionImpact.LOW, true,
+                        (o, v) -> o.iris_reassociate_matrices = v, o -> o.iris_reassociate_matrices,
+                        NvidiumOptionFlags.REQUIRES_SHADER_RELOAD == null ? new OptionFlag[0]
+                                : new OptionFlag[]{NvidiumOptionFlags.REQUIRES_SHADER_RELOAD}))
                 .build();
 
         return ImmutableList.of(safe, experimental);

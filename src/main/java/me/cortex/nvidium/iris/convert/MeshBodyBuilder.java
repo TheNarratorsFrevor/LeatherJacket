@@ -16,7 +16,12 @@ public final class MeshBodyBuilder {
     private static final Logger LOGGER = LoggerFactory.getLogger("Nvidium/IrisMeshConverter");
 
     public static MeshShaderConverter.Result build(String vertex, String fragment) {
-        VertexToMeshPass pass = new VertexToMeshPass();
+        return build(vertex, fragment, false);
+    }
+
+    /** @param reassociate config iris_reassociate_matrices: see {@link MatrixReassociation}. */
+    public static MeshShaderConverter.Result build(String vertex, String fragment, boolean reassociate) {
+        VertexToMeshPass pass = new VertexToMeshPass(reassociate);
         pass.convert(vertex);
 
         StringBuilder sb = new StringBuilder(pass.printedBody.length() + 2048);
@@ -49,6 +54,7 @@ public final class MeshBodyBuilder {
                 : VertexToMeshPass.renameWordsInFragment(fragment, pass.interfaceReservedRenames);
 
         for (String w : pass.warnings) LOGGER.warn("Iris mesh conversion: {}", w);
+        if (pass.reassociation != null) LOGGER.info("Iris mesh conversion: {}", pass.reassociation);
         return new MeshShaderConverter.Result(sb.toString(), frag, List.copyOf(pass.extensions), pass.outputSlots);
     }
 

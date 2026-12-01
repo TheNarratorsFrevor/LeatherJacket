@@ -52,6 +52,10 @@ public class NvidiumConfig {
     public boolean shadow_occlusion_cull = false;
     /** Depth prepass for gbuffer solid terrain (experimental, opt-in; docs/IRIS_CONTRACTS.md "Depth prepass"). */
     public boolean depth_prepass = false;
+    /** Converter: CPU-computed nvd_ModelViewProjectionMatrix for Iris's (iris_ProjectionMatrix * iris_ModelViewMatrix),
+     *  plus uniform matrix chain reassociation (A*B)*x -> A*(B*x) in the converted pack VS (plan2 §2.1). Baked into the
+     *  programs: toggling rebuilds them (REQUIRES_SHADER_RELOAD). */
+    public boolean iris_reassociate_matrices = false;
 
     public static final float SHADOW_CLIP_SLACK_MIN = 1.0f;
     public static final float SHADOW_CLIP_SLACK_MAX = 2.0f;

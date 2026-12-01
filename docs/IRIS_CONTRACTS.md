@@ -91,7 +91,15 @@ Dump of successful builds too when `-Dnvidium.isDebug=TRUE` (the existing flag p
 On any compile/link/convert failure D dumps all stage sources + info logs to `<gameDir>/leatherjacket-debug/<pack>-<program>-*.{task,mesh,frag,log}`.
 
 ## Integration notes (merge of impl-A..E)
-- Names the converter body additionally declares (wrapper must not use): `nvd_blk_<Block>`, `nvd_ob_<Block>`, `nvd_slot`.
+- Names the converter body additionally declares (wrapper must not use): `nvd_blk_<Block>`, `nvd_ob_<Block>`, `nvd_slot`,
+  and (only with config `iris_reassociate_matrices`) `uniform mat4 nvd_ModelViewProjectionMatrix`.
+- Matrix reassociation (opt-in `iris_reassociate_matrices`, default off, `convert/MatrixReassociation.java`): Iris's
+  `(iris_ProjectionMatrix * iris_ModelViewMatrix)` becomes `nvd_ModelViewProjectionMatrix` (IrisTerrainProgram uploads
+  projection*modelView next to the other matrices when the uniform is active), and `(U1*...*Uk)*X` with every Ui a global
+  `uniform matN` (same N, not an array, name never used other than as a plain reference) becomes `(U1*(...*(Uk*(X))))`.
+  Skipped for a VS containing `precise` or `invariant`. Baked into the programs: the option carries
+  REQUIRES_SHADER_RELOAD, whose apply path calls `IrisTerrainPrograms.deleteAll()`. Every program built from one VS gets
+  the same rewrite (prepass pair stays bit-identical to itself).
 - `nvd_attr_mc_midTexCoord.xy` = raw u16 quad-average uv (XHFP attribute is UNSIGNED_SHORT, not normalized); `mc_Entity.y` = real signed renderType.
 - Shadow pass: E commits pending section/geometry uploads (`sectionManager.commitChanges()` + `uploadStream.commit()`) before drawing so
   the GPU metadata never points at decommitted geometry; no other main-camera state is touched.
