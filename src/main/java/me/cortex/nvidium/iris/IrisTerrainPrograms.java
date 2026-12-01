@@ -32,6 +32,7 @@ public class IrisTerrainPrograms {
     // ---- cache ----
     private static SodiumTerrainPipeline cachedStp = null;
     private static int cachedVersion = Integer.MIN_VALUE;
+    private static boolean cachedSeparateAo = false;//NVD_SEPARATE_AO is baked into the mesh stage
     private static IrisTerrainPrograms cached = null;
     private static UnsupportedPackException cachedFailure = null;
     private static boolean warnedNoPipeline = false;
@@ -52,7 +53,8 @@ public class IrisTerrainPrograms {
         warnedNoPipeline = false;
         int version = Iris.getPipelineManager().getVersionCounterForSodiumShaderReload();
 
-        if (stp == cachedStp && version == cachedVersion) {
+        boolean separateAo = IrisMode.separateAo;
+        if (stp == cachedStp && version == cachedVersion && separateAo == cachedSeparateAo) {
             if (cachedFailure != null) throw cachedFailure;
             if (cached != null) return cached;
         }
@@ -60,6 +62,7 @@ public class IrisTerrainPrograms {
         deleteAll();
         cachedStp = stp;
         cachedVersion = version;
+        cachedSeparateAo = separateAo;
         long start = System.nanoTime();
         try {
             cached = build(stp);
@@ -333,6 +336,9 @@ public class IrisTerrainPrograms {
         sb.append("#version 460 core\n");
         sb.append("#extension GL_NV_mesh_shader : require\n");
         sb.append("#extension GL_NV_gpu_shader5 : require\n");
+        // The wrapper's scene UBO has NV pointer members (same as occlusion/scene.glsl). Nvidium's own shaders compile
+        // with gpu_shader5 alone on NVIDIA; enable shader_buffer_load explicitly anyway (warn-only if unknown).
+        sb.append("#extension GL_NV_shader_buffer_load : enable\n");
         if (conv.extensions() != null) {
             for (String ext : conv.extensions()) {
                 if (ext == null) continue;
@@ -343,6 +349,9 @@ public class IrisTerrainPrograms {
         // 2. NVD_* defines (reserved prefix, safe ahead of pack code)
         var nvd = ShaderConstants.builder();
         addNvdDefines(nvd, kind, quads);
+        // Vertex byte 6 holds AO instead of the light low nibbles when the pack sets separateAo (A -> B contract);
+        // the wrapper decodes it according to this define. IrisMode.separateAo is fixed per RSM / pipeline.
+        if (IrisMode.separateAo) nvd.add("NVD_SEPARATE_AO");
         appendLines(sb, nvd.build().getDefineStrings());
         // 3. mesh layout
         appendLines(sb, ShaderParser.parseShader("#import <" + MESH_LAYOUT + ">"));

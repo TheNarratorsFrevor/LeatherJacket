@@ -43,10 +43,11 @@ See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
 
 ### B ↔ C: mesh shader composition (§4)
 Final mesh source is composed by D in this order:
-1. `#version 460 core`, `#extension GL_NV_mesh_shader : require`, `#extension GL_NV_gpu_shader5 : require`, pack extension lines (`Result.extensions`)
-2. `#define NVD_QUADS_PER_MESHLET <8|4>` (+ `#define NVD_TRANSLUCENT` for translucent/shadowTranslucent, `#define NVD_SHADOW` for shadow programs)
+1. `#version 460 core`, `#extension GL_NV_mesh_shader : require`, `#extension GL_NV_gpu_shader5 : require`, `#extension GL_NV_shader_buffer_load : enable` (integration: the wrapper's scene UBO has NV pointer members), pack extension lines (`Result.extensions`)
+2. `#define NVD_QUADS_PER_MESHLET <8|4>` (+ `#define NVD_TRANSLUCENT` for translucent/shadowTranslucent, `#define NVD_SHADOW` for shadow programs, `#define NVD_SEPARATE_AO` when `IrisMode.separateAo` — the wrapper decodes vertex byte 6 as AO with it, as light low nibbles without it)
 3. B's `terrain/iris/mesh_layout.glsl` — exactly: `layout(local_size_x = NVD_QUADS_PER_MESHLET*4) in; layout(triangles, max_vertices = NVD_QUADS_PER_MESHLET*4, max_primitives = NVD_QUADS_PER_MESHLET*2) out;` (so unsized `out T x[];` arrays declared later are sized)
 4. `Result.body` (converter output)
+4b. Nvidium's generic defines (`DEBUG`, `STATISTICS_*`, `TRANSLUCENCY_SORTING_*` capped at SECTIONS) — placed after the pack code so they cannot rewrite pack identifiers
 5. B's `terrain/iris/mesh_wrapper.glsl` (+ whatever it `#import`s; D resolves `#import <nvidium:...>` via Sodium `ShaderParser` like `ShaderLoader` does, with the same defines) — defines `void main()`.
 
 Names the **converter body** declares (plain globals, no qualifiers) and the wrapper writes before calling `nvd_assignAttributes(); iris_vertMain();`:
@@ -59,7 +60,7 @@ vec4  nvd_attr_iris_Normal;      // xyz normalized face normal, w 0
 vec4  nvd_attr_at_tangent;       // xyz tangent, w = ±1
 vec4  nvd_attr_mc_midTexCoord;   // xy = EXACT value the GL attribute mc_midTexCoord delivers for Iris's XHFP format, zw = 0,1
 vec4  nvd_attr_mc_Entity;        // (blockId, renderType, 0, 1) as the short2 attribute delivers it (non-normalized ints → float)
-vec4  nvd_attr_at_midBlock;      // xyz as the byte attribute delivers it (signed, non-normalized; 0 when renderType == -1 i.e. Q.renderType==0), w 0
+vec4  nvd_attr_at_midBlock;      // xyz as the byte attribute delivers it (signed, non-normalized; 0 only for voxelized light blocks, i.e. real renderType 0 = Q field 1, matching Iris ignoreMidBlock), w 1 (3-component attribute, GL default)
 int   iris_VertexID;   // (quadIdx<<2)+corner
 vec4  iris_vs_Position; // written by converted VS (former gl_Position)
 float iris_vs_PointSize;
@@ -85,4 +86,12 @@ command-buffer pointers point at the shadow command list — E provides it with 
 Iris-patched pack FS with converter renames applied (`Result.fragment`). D compiles it unchanged otherwise.
 
 ## Debug
+Dump of successful builds too when `-Dnvidium.isDebug=TRUE` (the existing flag parser requires uppercase `TRUE`).
 On any compile/link/convert failure D dumps all stage sources + info logs to `<gameDir>/nvidium-iris-debug/<pack>-<program>-*.{task,mesh,frag,log}`.
+
+## Integration notes (merge of impl-A..E)
+- Names the converter body additionally declares (wrapper must not use): `nvd_blk_<Block>`, `nvd_ob_<Block>`, `nvd_slot`.
+- `nvd_attr_mc_midTexCoord.xy` = raw u16 quad-average uv (XHFP attribute is UNSIGNED_SHORT, not normalized); `mc_Entity.y` = real signed renderType.
+- Shadow pass: E commits pending section/geometry uploads (`sectionManager.commitChanges()` + `uploadStream.commit()`) before drawing so
+  the GPU metadata never points at decommitted geometry; no other main-camera state is touched.
+- Task shaders: shadow-mode clip test is opt-in (`NVD_SHADOW_CLIP_TEST`); culling in shadow relies on E's CPU region test against the shadow viewport.
