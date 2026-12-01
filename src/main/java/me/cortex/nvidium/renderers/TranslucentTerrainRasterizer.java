@@ -23,9 +23,9 @@ public class TranslucentTerrainRasterizer extends Phase {
     private final int lightSampler = glGenSamplers();
 
     private final Shader shader = Shader.make()
-            .addSource(TASK, ShaderLoader.parse(new Identifier("nvidium", "terrain/translucent/task.glsl")))
-            .addSource(MESH, ShaderLoader.parse(new Identifier("nvidium", "terrain/translucent/mesh.glsl")))
-            .addSource(FRAGMENT, ShaderLoader.parse(new Identifier("nvidium", "terrain/translucent/frag.frag")))
+            .addSource(TASK, ShaderLoader.parse(new Identifier("leatherjacket", "terrain/translucent/task.glsl")))
+            .addSource(MESH, ShaderLoader.parse(new Identifier("leatherjacket", "terrain/translucent/mesh.glsl")))
+            .addSource(FRAGMENT, ShaderLoader.parse(new Identifier("leatherjacket", "terrain/translucent/frag.frag")))
             .compile();
 
     public TranslucentTerrainRasterizer() {

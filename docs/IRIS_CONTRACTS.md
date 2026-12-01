@@ -46,7 +46,7 @@ Final mesh source is composed by D in this order:
 3. B's `terrain/iris/mesh_layout.glsl` — exactly: `layout(local_size_x = NVD_QUADS_PER_MESHLET*4) in; layout(triangles, max_vertices = NVD_QUADS_PER_MESHLET*4, max_primitives = NVD_QUADS_PER_MESHLET*2) out;` (so unsized `out T x[];` arrays declared later are sized)
 4. `Result.body` (converter output)
 4b. Nvidium's generic defines (`DEBUG`, `STATISTICS_*`, `TRANSLUCENCY_SORTING_*` capped at SECTIONS) — placed after the pack code so they cannot rewrite pack identifiers
-5. B's `terrain/iris/mesh_wrapper.glsl` (+ whatever it `#import`s; D resolves `#import <nvidium:...>` via Sodium `ShaderParser` like `ShaderLoader` does, with the same defines) — defines `void main()`.
+5. B's `terrain/iris/mesh_wrapper.glsl` (+ whatever it `#import`s; D resolves `#import <leatherjacket:...>` via Sodium `ShaderParser` like `ShaderLoader` does, with the same defines) — defines `void main()`.
 
 Names the **converter body** declares (plain globals, no qualifiers) and the wrapper writes before calling `nvd_assignAttributes(); iris_vertMain();`:
 ```glsl
@@ -88,7 +88,7 @@ Iris-patched pack FS with converter renames applied (`Result.fragment`). D compi
 
 ## Debug
 Dump of successful builds too when `-Dnvidium.isDebug=TRUE` (the existing flag parser requires uppercase `TRUE`).
-On any compile/link/convert failure D dumps all stage sources + info logs to `<gameDir>/nvidium-iris-debug/<pack>-<program>-*.{task,mesh,frag,log}`.
+On any compile/link/convert failure D dumps all stage sources + info logs to `<gameDir>/leatherjacket-debug/<pack>-<program>-*.{task,mesh,frag,log}`.
 
 ## Integration notes (merge of impl-A..E)
 - Names the converter body additionally declares (wrapper must not use): `nvd_blk_<Block>`, `nvd_ob_<Block>`, `nvd_slot`.

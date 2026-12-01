@@ -11,7 +11,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-#import <nvidium:occlusion/scene.glsl>
+#import <leatherjacket:occlusion/scene.glsl>
 
 
 //This is 1 since each task shader workgroup -> multiple meshlets. its not each globalInvocation (afaik)
@@ -25,7 +25,7 @@ bool shouldRenderVisible(uint sectionId) {
     return (data&uint8_t(3)) == uint8_t(1);//If the section was not visible last frame but is visible this frame, render it
 }
 
-#import <nvidium:terrain/task_common.glsl>
+#import <leatherjacket:terrain/task_common.glsl>
 
 void main() {
     uint sectionId = gl_WorkGroupID.x;

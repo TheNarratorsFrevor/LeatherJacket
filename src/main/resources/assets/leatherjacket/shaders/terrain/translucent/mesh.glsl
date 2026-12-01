@@ -11,9 +11,9 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-#import <nvidium:occlusion/scene.glsl>
-#import <nvidium:terrain/fog.glsl>
-#import <nvidium:terrain/vertex_format.glsl>
+#import <leatherjacket:occlusion/scene.glsl>
+#import <leatherjacket:terrain/fog.glsl>
+#import <leatherjacket:terrain/vertex_format.glsl>
 
 
 #ifdef TRANSLUCENCY_SORTING_QUADS

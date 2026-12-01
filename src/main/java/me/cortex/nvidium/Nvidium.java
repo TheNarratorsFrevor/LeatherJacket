@@ -10,7 +10,7 @@ import org.slf4j.LoggerFactory;
 
 public class Nvidium {
     public static final String MOD_VERSION;
-    public static final Logger LOGGER = LoggerFactory.getLogger("Nvidium");
+    public static final Logger LOGGER = LoggerFactory.getLogger("LeatherJacket");
     public static boolean IS_COMPATIBLE = false;
     public static boolean IS_ENABLED = false;
     public static boolean IS_DEBUG = System.getProperty("nvidium.isDebug", "false").equals("TRUE");
@@ -20,7 +20,7 @@ public class Nvidium {
     public static NvidiumConfig config = NvidiumConfig.loadOrCreate();
 
     static {
-        ModContainer mod = (ModContainer) FabricLoader.getInstance().getModContainer("nvidium").orElseThrow(NullPointerException::new);
+        ModContainer mod = (ModContainer) FabricLoader.getInstance().getModContainer("leatherjacket").orElseThrow(NullPointerException::new);
         MOD_VERSION = mod.getMetadata().getVersion().getFriendlyString();
     }
     //TODO: basicly have the terrain be a virtual geometry buffer
@@ -43,7 +43,7 @@ public class Nvidium {
         if (IS_COMPATIBLE) {
             LOGGER.info("All capabilities met");
         } else {
-            LOGGER.warn("Not all requirements met, disabling nvidium");
+            LOGGER.warn("Not all requirements met, disabling LeatherJacket");
         }
         if (IS_COMPATIBLE && Util.getOperatingSystem() == Util.OperatingSystem.LINUX) {
             LOGGER.warn("Linux currently uses fallback terrain buffer due to driver inconsistencies, expect increase vram usage");

@@ -1,19 +1,23 @@
 {
   "schemaVersion": 1,
-  "id": "nvidium",
+  "id": "leatherjacket",
   "version": "${version}",
-  "name": "Nvidium",
-  "description": "Replacement rendering engine for sodium",
+  "name": "LeatherJacket",
+  "description": "Nvidium fork that works with Iris shaderpacks",
   "authors": [
+    "Narrator",
     "Cortex"
   ],
-  "contact": {},
+  "contact": {
+    "sources": "https://github.com/TheNarratorsFrevor/LeatherJacket"
+  },
   "license": "LGPL-3.0",
-  "icon": "assets/nvidium/nvidium.png",
+  "icon": "assets/leatherjacket/nvidium.png",
   "environment": "client",
+  "provides": ["nvidium"],
   "entrypoints": {},
   "mixins": [
-    "nvidium.mixins.json"
+    "leatherjacket.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=0.14",

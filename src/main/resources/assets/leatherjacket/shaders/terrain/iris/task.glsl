@@ -20,13 +20,13 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-#import <nvidium:terrain/iris/task_scene.glsl>
+#import <leatherjacket:terrain/iris/task_scene.glsl>
 
 #ifndef NVD_QUADS_PER_MESHLET
 #error NVD_QUADS_PER_MESHLET must be defined (8 or 4) and match the mesh stage
 #endif
 
-#import <nvidium:terrain/iris/task_shadow_cull.glsl>
+#import <leatherjacket:terrain/iris/task_shadow_cull.glsl>
 
 //This is 1 since each task shader workgroup -> multiple meshlets
 layout(local_size_x=1) in;

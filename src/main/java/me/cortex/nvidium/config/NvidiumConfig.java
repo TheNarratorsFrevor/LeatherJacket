@@ -75,6 +75,6 @@ public class NvidiumConfig {
     private static Path getConfigPath() {
         return FabricLoader.getInstance()
                 .getConfigDir()
-                .resolve("nvidium-config.json");
+                .resolve("leatherjacket-config.json");
     }
 }

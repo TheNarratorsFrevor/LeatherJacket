@@ -10,11 +10,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * Writes generated shader sources and GL info logs to {@code <gameDir>/nvidium-iris-debug/} so the user can send them back.
+ * Writes generated shader sources and GL info logs to {@code <gameDir>/leatherjacket-debug/} so the user can send them back.
  * Never throws.
  */
 final class IrisDebugDump {
-    static final String DIR_NAME = "nvidium-iris-debug";
+    static final String DIR_NAME = "leatherjacket-debug";
 
     private IrisDebugDump() {}
 

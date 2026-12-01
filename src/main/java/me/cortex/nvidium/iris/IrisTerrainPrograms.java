@@ -21,10 +21,10 @@ import java.util.Optional;
  *  (SodiumTerrainPipeline identity, PipelineManager.getVersionCounterForSodiumShaderReload()).
  *  Render thread only. */
 public class IrisTerrainPrograms {
-    private static final String TASK_OPAQUE = "nvidium:terrain/iris/task.glsl";
-    private static final String TASK_TRANSLUCENT = "nvidium:terrain/iris/translucent_task.glsl";
-    private static final String MESH_LAYOUT = "nvidium:terrain/iris/mesh_layout.glsl";
-    private static final String MESH_WRAPPER = "nvidium:terrain/iris/mesh_wrapper.glsl";
+    private static final String TASK_OPAQUE = "leatherjacket:terrain/iris/task.glsl";
+    private static final String TASK_TRANSLUCENT = "leatherjacket:terrain/iris/translucent_task.glsl";
+    private static final String MESH_LAYOUT = "leatherjacket:terrain/iris/mesh_layout.glsl";
+    private static final String MESH_WRAPPER = "leatherjacket:terrain/iris/mesh_wrapper.glsl";
 
     /** Spec minimum for GL_MAX_MESH_TOTAL_MEMORY_SIZE_NV. */
     private static final int MIN_MESH_MEMORY = 16384;

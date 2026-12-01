@@ -6,6 +6,8 @@ Fork of [Nvidium](https://github.com/MCRcortex/nvidium) by Cortex. Stock Nvidium
 
 Named after Jensen's jacket.
 
+Mod id is `leatherjacket`. It also declares itself as `nvidium`, so don't install both.
+
 In my testing it gets around 160 fps with shaders, against 110 on plain Iris + Sodium.
 
 ## Requirements
@@ -20,7 +22,7 @@ In my testing it gets around 160 fps with shaders, against 110 on plain Iris + S
 - Tested with BSL, Complementary Reimagined and Sildur's Vibrant.
 - Packs that use geometry shaders on terrain fall back to regular Iris + Sodium.
 - Solid and cutout blocks share the cutout shader for now, and translucent sorting is per section, not per quad.
-- Launch with `-Dnvidium.isDebug=TRUE` and failed shader conversions get dumped to `nvidium-iris-debug/`.
+- Launch with `-Dnvidium.isDebug=TRUE` and failed shader conversions get dumped to `leatherjacket-debug/`.
 
 ## Building
 

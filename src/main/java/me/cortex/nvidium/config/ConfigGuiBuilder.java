@@ -45,10 +45,10 @@ public class ConfigGuiBuilder {
 
         if (Nvidium.IS_COMPATIBLE && !Nvidium.IS_ENABLED && !Nvidium.FORCE_DISABLE) {
             String reason = blacklistReason();
-            String name = reason != null ? "Nvidium disabled: shaderpack unsupported" : "Nvidium disabled for the current shaderpack";
+            String name = reason != null ? "LeatherJacket disabled: shaderpack unsupported" : "LeatherJacket disabled for the current shaderpack";
             String tooltip = reason != null
-                    ? "Nvidium cannot render this shaderpack and fell back to Sodium + Iris. Reason: " + reason
-                    : "Nvidium is disabled for the current shaderpack";
+                    ? "LeatherJacket cannot render this shaderpack and fell back to Sodium + Iris. Reason: " + reason
+                    : "LeatherJacket is disabled for the current shaderpack";
             groups.add(OptionGroup.createBuilder()
                     .add(OptionImpl.createBuilder(boolean.class, store)
                             .setName(Text.literal(name))

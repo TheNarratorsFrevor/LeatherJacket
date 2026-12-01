@@ -12,7 +12,7 @@ targetCompatibility = JavaVersion.VERSION_17
 apply plugin: "fabric-loom"
 
 loom {
-    mixin.defaultRefmapName = "nvidium.refmap.json"
+    mixin.defaultRefmapName = "leatherjacket.refmap.json"
     runs {
         it.configureEach {
             vmArgs("-Xmx8G", "-XX:+UseZGC")
@@ -22,7 +22,7 @@ loom {
 
 processResources {
     inputs.property "version", project.version
-    archivesBaseName = "nvidium"
+    archivesBaseName = "leatherjacket"
     filesMatching("fabric.mod.json") {
         expand "version": project.version
     }

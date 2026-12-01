@@ -11,9 +11,9 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-#import <nvidium:occlusion/scene.glsl>
-#import <nvidium:terrain/fog.glsl>
-#import <nvidium:terrain/vertex_format.glsl>
+#import <leatherjacket:occlusion/scene.glsl>
+#import <leatherjacket:terrain/fog.glsl>
+#import <leatherjacket:terrain/vertex_format.glsl>
 
 
 //It seems like for terrain at least, the sweat spot is ~16 quads per mesh invocation (even if the local size is not 32 )
