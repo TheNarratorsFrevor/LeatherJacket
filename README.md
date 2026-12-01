@@ -8,7 +8,7 @@ Named after Jensen's jacket.
 
 Mod id is `leatherjacket`. It also declares itself as `nvidium`, so don't install both.
 
-In my testing it gets around 160 fps with shaders, against 110 on plain Iris + Sodium.
+In my testing 0.2.5 got around 160 fps with shaders, against 110 on plain Iris + Sodium.
 
 ## Requirements
 
@@ -21,8 +21,32 @@ In my testing it gets around 160 fps with shaders, against 110 on plain Iris + S
 
 - Tested with BSL, Complementary Reimagined and Sildur's Vibrant.
 - Packs that use geometry shaders on terrain fall back to regular Iris + Sodium.
-- Solid and cutout blocks share the cutout shader for now, and translucent sorting is per section, not per quad.
+- Translucent sorting is per section, not per quad, when a shaderpack is on.
+- With shaders on, region keep distance is locked to vanilla. Packs break with terrain past the far plane.
 - Launch with `-Dnvidium.isDebug=TRUE` and failed shader conversions get dumped to `leatherjacket-debug/`.
+
+## Shader Perf options
+
+There's a Shader Perf page in Sodium's video settings.
+
+On by default, no visual change:
+- Shadow terrain is culled per section against Iris's shadow frustum, same as Iris does with Sodium.
+- Solid blocks use the pack's solid program instead of the cutout one. Skipped automatically when the pack's solid shader discards anyway.
+
+Off by default, these can change how shadows look:
+- Clip shadows to the shadow map, with a slack slider.
+- Shadow distance cap.
+- Cull shadow faces pointing at the sun.
+- Shadow occlusion culling (experimental).
+- Skip sections sunlight can't reach (experimental).
+- Depth prepass (experimental).
+- Matrix reassociation in converted shaders.
+
+Packs that write voxel data from the shadow pass (Complementary colored lighting, BSL multicolored blocklight) get the shadow ones forced off. The reason shows on F3.
+
+## Profiling
+
+Launch with `-Dnvidium.profile=true` for per-pass GPU/CPU timings on F3. See `docs/PROFILER.md`.
 
 ## Building
 
