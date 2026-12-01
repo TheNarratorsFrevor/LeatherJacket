@@ -81,6 +81,15 @@ public class UploadingBufferStream {
 
 
     public void commit() {
+        //Nothing staged: skip the flushes, copies and both barriers (perf plan 3.2). Every upload() adds to
+        // uploadList (and a fresh allocation to flushList), so with both empty there is nothing for the barriers
+        // to order. Downloads still get a CLIENT_MAPPED barrier from the main frame's commit, which always carries
+        // the scene uniform upload.
+        if (this.uploadList.isEmpty() && this.flushList.isEmpty()) {
+            this.caddr = -1;
+            this.offset = 0;
+            return;
+        }
         //First flush all the allocations and enqueue them to be freed
         {
             for (long alloc : flushList) {

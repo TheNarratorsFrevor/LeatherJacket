@@ -152,6 +152,84 @@ public class ConfigGuiBuilder {
                 .build());
         if (Nvidium.IS_COMPATIBLE) {
             pages.add(new OptionPage(Text.translatable("nvidium.options.pages.nvidium"), ImmutableList.copyOf(groups)));
+            if (IrisCheck.IRIS_LOADED) {
+                pages.add(new OptionPage(Text.translatable("nvidium.options.pages.shader_perf"), buildShaderPerfGroups()));
+            }
         }
+    }
+
+    //Wave-2 opt-ins: the GUI only enables a toggle once its implementation is merged. Flip to true when it lands
+    // (the config field itself always exists and persists).
+    static final boolean LIGHT_FACE_CULL_AVAILABLE = true;
+    static final boolean SHADOW_OCCLUSION_CULL_AVAILABLE = false;
+    static final boolean DEPTH_PREPASS_AVAILABLE = false;
+
+    private static OptionImpl<NvidiumConfig, Boolean> tick(String key, OptionImpact impact, boolean available,
+                                                           java.util.function.BiConsumer<NvidiumConfig, Boolean> set,
+                                                           java.util.function.Function<NvidiumConfig, Boolean> get,
+                                                           OptionFlag... flags) {
+        Text tooltip = Text.translatable("nvidium.options." + key + ".tooltip");
+        if (!available) {
+            tooltip = Text.empty().append(tooltip).append("\n\n").append(Text.translatable("nvidium.options.not_available"));
+        }
+        return OptionImpl.createBuilder(boolean.class, store)
+                .setName(Text.translatable("nvidium.options." + key + ".name"))
+                .setTooltip(tooltip)
+                .setControl(TickBoxControl::new)
+                .setImpact(impact)
+                .setEnabled(Nvidium.IS_COMPATIBLE && available)
+                .setBinding(set, get)
+                .setFlags(flags)
+                .build();
+    }
+
+    /** Shaderpack (Iris mode) performance options. All read live by the renderer, except iris_split_solid which
+     *  rebuilds the Iris terrain programs on apply (MixinSodiumOptionsGUI -> NvidiumWorldRenderer.reloadShaders). */
+    private static ImmutableList<OptionGroup> buildShaderPerfGroups() {
+        OptionFlag shaderReload = NvidiumOptionFlags.REQUIRES_SHADER_RELOAD;
+        OptionFlag[] splitFlags = shaderReload != null ? new OptionFlag[]{shaderReload} : new OptionFlag[0];
+
+        OptionGroup safe = OptionGroup.createBuilder()
+                .add(tick("shadow_section_cull", OptionImpact.MEDIUM, true,
+                        (o, v) -> o.shadow_section_cull = v, o -> o.shadow_section_cull))
+                .add(tick("iris_split_solid", OptionImpact.MEDIUM, true,
+                        (o, v) -> o.iris_split_solid = v, o -> o.iris_split_solid, splitFlags))
+                .add(tick("debug_gl_errors", OptionImpact.LOW, true,
+                        (o, v) -> o.debug_gl_errors = v, o -> o.debug_gl_errors))
+                .build();
+
+        OptionGroup experimental = OptionGroup.createBuilder()
+                .add(tick("shadow_clip_xy", OptionImpact.MEDIUM, true,
+                        (o, v) -> o.shadow_clip_xy = v, o -> o.shadow_clip_xy))
+                .add(OptionImpl.createBuilder(int.class, store)
+                        .setName(Text.translatable("nvidium.options.shadow_clip_slack.name"))
+                        .setTooltip(Text.translatable("nvidium.options.shadow_clip_slack.tooltip"))
+                        .setControl(option -> new SliderControl(option,
+                                Math.round(NvidiumConfig.SHADOW_CLIP_SLACK_MIN * 100), Math.round(NvidiumConfig.SHADOW_CLIP_SLACK_MAX * 100), 5,
+                                x -> Text.literal(String.format(java.util.Locale.ROOT, "%.2fx", x / 100.0f))))
+                        .setImpact(OptionImpact.LOW)
+                        .setEnabled(Nvidium.IS_COMPATIBLE)
+                        .setBinding((o, v) -> o.shadow_clip_slack = v / 100.0f, o -> Math.round(o.shadow_clip_slack * 100.0f))
+                        .setFlags()
+                        .build())
+                .add(OptionImpl.createBuilder(int.class, store)
+                        .setName(Text.translatable("nvidium.options.shadow_distance_cap.name"))
+                        .setTooltip(Text.translatable("nvidium.options.shadow_distance_cap.tooltip"))
+                        .setControl(option -> new SliderControl(option, 0, NvidiumConfig.SHADOW_DISTANCE_CAP_MAX, 1,
+                                x -> x == 0 ? Text.translatable("nvidium.options.off") : Text.translatable("nvidium.options.chunks", x)))
+                        .setImpact(OptionImpact.HIGH)
+                        .setEnabled(Nvidium.IS_COMPATIBLE)
+                        .setBinding((o, v) -> o.shadow_distance_cap = v, o -> o.shadow_distance_cap)
+                        .setFlags()
+                        .build())
+                .add(tick("shadow_light_face_cull", OptionImpact.MEDIUM, LIGHT_FACE_CULL_AVAILABLE,
+                        (o, v) -> o.shadow_light_face_cull = v, o -> o.shadow_light_face_cull))
+                .add(tick("shadow_occlusion_cull", OptionImpact.HIGH, SHADOW_OCCLUSION_CULL_AVAILABLE,
+                        (o, v) -> o.shadow_occlusion_cull = v, o -> o.shadow_occlusion_cull))
+                .add(tick("depth_prepass", OptionImpact.VARIES, DEPTH_PREPASS_AVAILABLE,
+                        (o, v) -> o.depth_prepass = v, o -> o.depth_prepass))
+                .build();
+
+        return ImmutableList.of(safe, experimental);
     }
 }

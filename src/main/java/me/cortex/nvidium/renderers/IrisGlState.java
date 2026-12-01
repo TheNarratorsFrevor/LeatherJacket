@@ -76,8 +76,39 @@ public final class IrisGlState {
         org.lwjgl.opengl.GL11.glDisableClientState(GL_DRAW_INDIRECT_UNIFIED_NV);
     }
 
-    /** Drains every pending GL error (glGetError only returns one per call). Returns the first one, or 0. */
+    //---- GL error check gating (perf plan 3.3) ----
+    //Each Iris pass (main, translucent, shadow opaque, shadow translucent) starts with drainErrors() and ends with
+    // checkErrorsLogOnce(). With debug_gl_errors off, both are skipped except during a short heartbeat window every
+    // HEARTBEAT_PASSES passes (~4 passes per frame -> about once every 256 frames), so a persistent error state is
+    // still logged. The decision is taken in drainErrors() (start of a pass) and reused by the checks of that pass,
+    // so a pass is either fully checked (drained at start, checked at end) or not at all.
+    private static final int HEARTBEAT_PASSES = 1024;//power of two
+    private static final int HEARTBEAT_WINDOW = 4;
+    private static int passCounter;
+    private static boolean passChecked = true;
+
+    private static boolean debugEnabled() {
+        var cfg = Nvidium.config;
+        return cfg == null || cfg.debug_gl_errors;
+    }
+
+    /** True if the current pass (since the last drainErrors()) does GL error checks. Callers outside this class
+     *  (e.g. the bare glGetError in RenderPipeline.renderFrame0 for Iris mode) can gate on this. */
+    public static boolean checksActive() {
+        return passChecked || debugEnabled();
+    }
+
+    /** Start of an Iris pass: decides whether this pass is checked, and if so drains every pending GL error
+     *  (glGetError only returns one per call). Returns the first one, or 0 (always 0 when the pass is unchecked). */
     public static int drainErrors() {
+        int n = (passCounter = (passCounter + 1) & (HEARTBEAT_PASSES - 1));
+        passChecked = debugEnabled() || n < HEARTBEAT_WINDOW;
+        if (!passChecked) return 0;
+        return drainErrorsNow();
+    }
+
+    /** Unconditionally drains every pending GL error. Returns the first one, or 0. */
+    public static int drainErrorsNow() {
         int first = 0;
         for (int i = 0; i < 64; i++) {
             int err = GL11C.glGetError();
@@ -87,9 +118,10 @@ public final class IrisGlState {
         return first;
     }
 
-    /** Drains GL errors and logs (once per site) instead of throwing. */
+    /** Drains GL errors and logs (once per site) instead of throwing. Skipped for unchecked passes. */
     public static void checkErrorsLogOnce(String site) {
-        int err = drainErrors();
+        if (!checksActive()) return;
+        int err = drainErrorsNow();
         if (err != 0) {
             warnOnce("glerror:" + site, "GL error 0x" + Integer.toHexString(err) + " at " + site + " (Iris mode; further errors at this site are not logged)");
         }
