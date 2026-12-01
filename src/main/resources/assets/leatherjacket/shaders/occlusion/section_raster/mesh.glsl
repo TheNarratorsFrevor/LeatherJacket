@@ -89,6 +89,9 @@ void main() {
         vec3 minPos = mins + cornerCopy;
         vec3 maxPos = maxs + cornerCopy;
         bool isInSection = all(lessThan(minPos, vec3(ADD_SIZE))) && all(lessThan(vec3(-ADD_SIZE), maxPos));
+        //chunkPosition.w bit0: the Iris pack set frustum.culling=false (e.g. world curvature), so the raster of flat
+        // section boxes is not a valid frustum/occlusion test; treat every non-empty section of a drawn region as visible
+        isInSection = isInSection || ((chunkPosition.w & 1) != 0);
 
         //Shift and set, this gives us a bonus of having the last 8 frames as visibility history
         sectionVisibility[visibilityIndex] = uint8_t(lastData<<1) | uint8_t(isInSection?1:0);//Inject visibility aswell

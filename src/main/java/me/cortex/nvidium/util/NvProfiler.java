@@ -37,7 +37,7 @@ import static org.lwjgl.opengl.GL45C.*;
  *   Large (around a frame or more) = the CPU runs ahead, i.e. GPU-bound. Near zero = the GPU is waiting on the
  *   CPU/driver, i.e. CPU-bound.</li>
  *   <li>A/B skip toggles: system properties {@code nvidium.ab.skipShadowTerrain / skipMainTerrain /
- *   skipTranslucent}, overridable live (no restart) from {@code config/leatherjacket-profile.properties}
+ *   skipTranslucent / skipBarrier}, overridable live (no restart) from {@code config/leatherjacket-profile.properties}
  *   (polled every 120 frames). Only honoured when profiling.</li>
  * </ul>
  * Render thread only. Not thread safe by design.
@@ -50,6 +50,8 @@ public final class NvProfiler {
     public static boolean abSkipShadowTerrain;
     public static boolean abSkipMainTerrain;
     public static boolean abSkipTranslucent;
+    /** Skip the glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT) after the main primary terrain draw (plan2 §2.2). */
+    public static boolean abSkipBarrier;
 
     //------------------------------------------------------------------------------------------------ marks
     //GPU+CPU marks (id == GPU query slot). Keep < SLOTS.
@@ -182,7 +184,7 @@ public final class NvProfiler {
 
         static Path abFile;
         static long abFileStamp = Long.MIN_VALUE;
-        static boolean abSysShadow, abSysMain, abSysTranslucent;
+        static boolean abSysShadow, abSysMain, abSysTranslucent, abSysBarrier;
     }
 
     private static final class Acc {
@@ -430,17 +432,19 @@ public final class NvProfiler {
             S.abSysShadow = Boolean.getBoolean("nvidium.ab.skipShadowTerrain");
             S.abSysMain = Boolean.getBoolean("nvidium.ab.skipMainTerrain");
             S.abSysTranslucent = Boolean.getBoolean("nvidium.ab.skipTranslucent");
+            S.abSysBarrier = Boolean.getBoolean("nvidium.ab.skipBarrier");
             abSkipShadowTerrain = S.abSysShadow;
             abSkipMainTerrain = S.abSysMain;
             abSkipTranslucent = S.abSysTranslucent;
+            abSkipBarrier = S.abSysBarrier;
             try {
                 S.abFile = FabricLoader.getInstance().getConfigDir().resolve("leatherjacket-profile.properties");
             } catch (Throwable t) {
                 S.abFile = null;
             }
             pollAbFile();
-            Nvidium.LOGGER.info("[LJ prof] profiler enabled (GL_TIMESTAMP ring {}x{}, readback via {}). A/B: skipShadowTerrain={} skipMainTerrain={} skipTranslucent={}; live overrides in {}",
-                    RING, SLOTS, S.queryBuffer ? "query buffer + fence" : "glGetQueryObject", abSkipShadowTerrain, abSkipMainTerrain, abSkipTranslucent, S.abFile);
+            Nvidium.LOGGER.info("[LJ prof] profiler enabled (GL_TIMESTAMP ring {}x{}, readback via {}). A/B: skipShadowTerrain={} skipMainTerrain={} skipTranslucent={} skipBarrier={}; live overrides in {}",
+                    RING, SLOTS, S.queryBuffer ? "query buffer + fence" : "glGetQueryObject", abSkipShadowTerrain, abSkipMainTerrain, abSkipTranslucent, abSkipBarrier, S.abFile);
         } catch (Throwable t) {
             fail("init", t);
         }
@@ -450,7 +454,7 @@ public final class NvProfiler {
         if (S.disabled) return;
         S.disabled = true;
         S.frameOpen = false;
-        abSkipShadowTerrain = abSkipMainTerrain = abSkipTranslucent = false;
+        abSkipShadowTerrain = abSkipMainTerrain = abSkipTranslucent = abSkipBarrier = false;
         S.f3 = List.of("[LJ prof] disabled after an error in " + where + " (see log)");
         Nvidium.LOGGER.error("[LJ prof] profiler disabled after an error in " + where, t);
     }
@@ -566,7 +570,7 @@ public final class NvProfiler {
             long stamp = Files.exists(p) ? Files.getLastModifiedTime(p).toMillis() : -1;
             if (stamp == S.abFileStamp) return;
             S.abFileStamp = stamp;
-            boolean sh = S.abSysShadow, main = S.abSysMain, tr = S.abSysTranslucent;
+            boolean sh = S.abSysShadow, main = S.abSysMain, tr = S.abSysTranslucent, bar = S.abSysBarrier;
             if (stamp != -1) {
                 Properties props = new Properties();
                 try (Reader rd = Files.newBufferedReader(p)) {
@@ -575,16 +579,18 @@ public final class NvProfiler {
                 sh = parse(props, "nvidium.ab.skipShadowTerrain", sh);
                 main = parse(props, "nvidium.ab.skipMainTerrain", main);
                 tr = parse(props, "nvidium.ab.skipTranslucent", tr);
+                bar = parse(props, "nvidium.ab.skipBarrier", bar);
             }
-            if (sh != abSkipShadowTerrain || main != abSkipMainTerrain || tr != abSkipTranslucent) {
+            if (sh != abSkipShadowTerrain || main != abSkipMainTerrain || tr != abSkipTranslucent || bar != abSkipBarrier) {
                 abSkipShadowTerrain = sh;
                 abSkipMainTerrain = main;
                 abSkipTranslucent = tr;
+                abSkipBarrier = bar;
                 //Do not mix A and B in one window
                 S.win.reset();
                 S.log.reset();
                 S.lastLogNs = System.nanoTime();
-                Nvidium.LOGGER.info("[LJ prof] A/B toggles now: skipShadowTerrain={} skipMainTerrain={} skipTranslucent={}", sh, main, tr);
+                Nvidium.LOGGER.info("[LJ prof] A/B toggles now: skipShadowTerrain={} skipMainTerrain={} skipTranslucent={} skipBarrier={}", sh, main, tr, bar);
             }
         } catch (Throwable t) {
             Nvidium.LOGGER.warn("[LJ prof] could not read " + p + ": " + t);
@@ -635,8 +641,8 @@ public final class NvProfiler {
             k.append(' ').append(CNT_NAMES[i]).append(' ').append(Double.isNaN(a.kAvg(i)) ? "-" : String.format(Locale.ROOT, "%.0f", a.kAvg(i)));
         }
         out.add(k.toString());
-        if (abSkipShadowTerrain || abSkipMainTerrain || abSkipTranslucent) {
-            out.add("A/B ACTIVE: " + (abSkipShadowTerrain ? "skipShadowTerrain " : "") + (abSkipMainTerrain ? "skipMainTerrain " : "") + (abSkipTranslucent ? "skipTranslucent" : ""));
+        if (abSkipShadowTerrain || abSkipMainTerrain || abSkipTranslucent || abSkipBarrier) {
+            out.add("A/B ACTIVE: " + (abSkipShadowTerrain ? "skipShadowTerrain " : "") + (abSkipMainTerrain ? "skipMainTerrain " : "") + (abSkipTranslucent ? "skipTranslucent " : "") + (abSkipBarrier ? "skipBarrier" : ""));
         }
         return List.copyOf(out);
     }

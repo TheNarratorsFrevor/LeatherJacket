@@ -118,11 +118,22 @@ public final class VertexToMeshPass {
     private TranslationUnit tree;
     private Root root;
     private SlotCounter slotCounter;
+    private boolean usesPreciseOrInvariant;
     private final Set<String> renamedReserved = new LinkedHashSet<>();
     /** Every name the FS can see through the interface (varying names, block names, block member names). */
     private final Set<String> interfaceNames = new LinkedHashSet<>();
 
+    /** Config iris_reassociate_matrices. */
+    private final boolean reassociate;
+    /** Summary of the matrix rewrite (null when off), for the log. */
+    String reassociation;
+
     public VertexToMeshPass() {
+        this(false);
+    }
+
+    public VertexToMeshPass(boolean reassociate) {
+        this.reassociate = reassociate;
         t.setRootSupplier(RootSupplier.PREFIX_UNORDERED_ED_EXACT);
         t.setPrintType(PrintType.INDENTED);
         t.setThrowParseErrors(true);
@@ -137,6 +148,7 @@ public final class VertexToMeshPass {
 
     /** Runs the pass. Throws {@link UnsupportedPackException} for constructs it doesn't handle. */
     public void convert(String irisPatchedVertex) {
+        this.usesPreciseOrInvariant = MatrixReassociation.usesPreciseOrInvariant(irisPatchedVertex);
         String printed = t.transform(irisPatchedVertex);
         printed = VERSION_LINE.matcher(printed).replaceFirst("");
         this.printedBody = printed;
@@ -161,6 +173,11 @@ public final class VertexToMeshPass {
         slotCounter = new SlotCounter(tree);
         processGlobalScope();
         builtins();
+        if (reassociate) {
+            reassociation = usesPreciseOrInvariant
+                    ? "matrix reassociation skipped (shader uses precise/invariant)"
+                    : new MatrixReassociation(t, tree, root).run();
+        }
         List<String> hoisted = hoistGlobalInitializers();
         root.rename("main", "iris_vertMain");
         CompoundStatement mainBody = tree.getOneFunctionDefinitionBody("iris_vertMain");

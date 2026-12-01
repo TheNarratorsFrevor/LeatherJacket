@@ -93,6 +93,8 @@ public class IrisTerrainProgram {
     private final ProgramImages images;
 
     private final int locModelView, locModelViewInv, locProjection, locProjectionInv, locNormal;
+    /** nvd_ModelViewProjectionMatrix: only present when the converter's iris_reassociate_matrices rewrite used it. */
+    private final int locModelViewProjection;
     private final int locFogColor, locFogStart, locFogEnd;
     private final int locTaskMode;
 
@@ -174,6 +176,7 @@ public class IrisTerrainProgram {
         this.locProjection = GL20C.glGetUniformLocation(program, "iris_ProjectionMatrix");
         this.locProjectionInv = GL20C.glGetUniformLocation(program, "iris_ProjectionMatrixInverse");
         this.locNormal = GL20C.glGetUniformLocation(program, "iris_NormalMatrix");
+        this.locModelViewProjection = GL20C.glGetUniformLocation(program, "nvd_ModelViewProjectionMatrix");
         this.locFogColor = GL20C.glGetUniformLocation(program, "iris_FogColor");
         this.locFogStart = GL20C.glGetUniformLocation(program, "iris_FogStart");
         this.locFogEnd = GL20C.glGetUniformLocation(program, "iris_FogEnd");
@@ -246,6 +249,7 @@ public class IrisTerrainProgram {
         if (matrices != null) {
             setProjectionMatrix(matrices.projection());
             setModelViewMatrix(matrices.modelView());
+            setModelViewProjectionMatrix(matrices.projection(), matrices.modelView());
         }
 
         setTaskMode(kind.shadow ? MODE_SHADOW : MODE_PRIMARY);
@@ -333,6 +337,7 @@ public class IrisTerrainProgram {
         if (matrices != null) {
             setProjectionMatrix(matrices.projection());
             setModelViewMatrix(matrices.modelView());
+            setModelViewProjectionMatrix(matrices.projection(), matrices.modelView());
         }
     }
 
@@ -401,6 +406,13 @@ public class IrisTerrainProgram {
             Matrix4f inverted = new Matrix4f(matrix);
             inverted.invert();
             GL41C.glProgramUniformMatrix4fv(program, locProjectionInv, false, inverted.get(new float[16]));
+        }
+    }
+
+    // Replaces the shader's (iris_ProjectionMatrix * iris_ModelViewMatrix), see convert/MatrixReassociation
+    private void setModelViewProjectionMatrix(Matrix4fc projection, Matrix4fc modelView) {
+        if (locModelViewProjection >= 0) {
+            GL41C.glProgramUniformMatrix4fv(program, locModelViewProjection, false, new Matrix4f(projection).mul(modelView).get(new float[16]));
         }
     }
 

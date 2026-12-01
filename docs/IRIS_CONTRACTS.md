@@ -91,11 +91,29 @@ Dump of successful builds too when `-Dnvidium.isDebug=TRUE` (the existing flag p
 On any compile/link/convert failure D dumps all stage sources + info logs to `<gameDir>/leatherjacket-debug/<pack>-<program>-*.{task,mesh,frag,log}`.
 
 ## Integration notes (merge of impl-A..E)
-- Names the converter body additionally declares (wrapper must not use): `nvd_blk_<Block>`, `nvd_ob_<Block>`, `nvd_slot`.
+- Names the converter body additionally declares (wrapper must not use): `nvd_blk_<Block>`, `nvd_ob_<Block>`, `nvd_slot`,
+  and (only with config `iris_reassociate_matrices`) `uniform mat4 nvd_ModelViewProjectionMatrix`.
+- Matrix reassociation (opt-in `iris_reassociate_matrices`, default off, `convert/MatrixReassociation.java`): Iris's
+  `(iris_ProjectionMatrix * iris_ModelViewMatrix)` becomes `nvd_ModelViewProjectionMatrix` (IrisTerrainProgram uploads
+  projection*modelView next to the other matrices when the uniform is active), and `(U1*...*Uk)*X` with every Ui a global
+  `uniform matN` (same N, not an array, name never used other than as a plain reference) becomes `(U1*(...*(Uk*(X))))`.
+  Skipped for a VS containing `precise` or `invariant`. Baked into the programs: the option carries
+  REQUIRES_SHADER_RELOAD, whose apply path calls `IrisTerrainPrograms.deleteAll()`. Every program built from one VS gets
+  the same rewrite (prepass pair stays bit-identical to itself).
 - `nvd_attr_mc_midTexCoord.xy` = raw u16 quad-average uv (XHFP attribute is UNSIGNED_SHORT, not normalized); `mc_Entity.y` = real signed renderType.
 - Shadow pass: E commits pending section/geometry uploads (`sectionManager.commitChanges()` + `uploadStream.commit()`) before drawing so
   the GPU metadata never points at decommitted geometry; no other main-camera state is touched.
 - Task shaders: shadow-mode culling is described in "Shadow culling (perf)" below; the legacy compile-time `NVD_SHADOW_CLIP_TEST` path is kept but never defined.
+
+## Main scene `chunkPosition.w` flags (scene offset 76)
+`SceneData.chunkPosition.w` (was always 0) carries flags in the MAIN scene only; the shadow and shadow-occlusion
+scenes write 0 there. bit0 = the Iris pack set `frustum.culling=false` (`WorldRenderingPipeline.shouldDisableFrustumCulling()`,
+e.g. BSL `WORLD_CURVATURE`); written per frame by `RenderPipeline.renderFrame0` in Iris mode. With bit0 set,
+`occlusion/region_raster` marks every listed region visible and `occlusion/section_raster` marks every non-empty
+section of a visible region visible (bit0 of its history), because the raster of flat boxes would hide terrain the pack
+bends into view. The CPU region test already passes everything then (Iris's NonCullingFrustum viewport). Per-face
+culling in the primary/temporal task modes is unchanged (Sodium+Iris does the same). Bits 1-31 are free; no Iris
+task/mesh shader reads `.w`.
 
 ## Shadow culling (perf, owner: B — `ShadowPass.java`, `iris/IrisShadowCullData.java`, `terrain/iris/task_shadow_cull.glsl`, `task_scene.glsl` offset 160)
 

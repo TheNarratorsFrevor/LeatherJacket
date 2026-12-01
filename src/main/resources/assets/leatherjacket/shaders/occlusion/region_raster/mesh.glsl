@@ -70,6 +70,8 @@ void main() {
 
         if (gl_LocalInvocationID.x == 0) {
             bool cameraInRegion = all(lessThan(start*16+subchunkOffset.xyz, vec3(ADD_SIZE*16))) && all(lessThan(vec3(-ADD_SIZE*16), end*16+subchunkOffset.xyz));
+            //chunkPosition.w bit0: pack disabled frustum culling, every listed region counts as visible (see section_raster)
+            cameraInRegion = cameraInRegion || ((chunkPosition.w & 1) != 0);
             regionVisibility[visibilityIndex] = cameraInRegion?uint8_t(1):uint8_t(0);
         }
     }

@@ -268,7 +268,8 @@ public class RenderPipeline {
                     .translate(delta)//Translate the subchunk position
                     .getToAddress(addr);
             addr += 4*4*4;
-            new Vector4i(chunkPos.x, chunkPos.y, chunkPos.z, 0).getToAddress(addr);//Chunk the camera is in//TODO: THIS
+            //Chunk the camera is in; w = flags (bit0: Iris pack disabled frustum culling, see occlusion/scene.glsl)
+            new Vector4i(chunkPos.x, chunkPos.y, chunkPos.z, iris && irisNoFrustumCull() ? 1 : 0).getToAddress(addr);
             addr += 16;
             new Vector4f(delta,0).getToAddress(addr);//Subchunk offset (note, delta is already negated)
             addr += 16;
@@ -369,7 +370,11 @@ public class RenderPipeline {
             } else {
                 terrainRasterizer.raster(prevRegionCount, terrainCommandBuffer.getDeviceAddress());
             }
-            glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+            //Probably redundant (plan2 §2.2): the next consumer is the region raster's fixed-function depth test, which GL
+            // already orders after the primary draw. Kept by default; -Dnvidium.ab.skipBarrier (profiler only) drops it
+            if (!(NvProfiler.ENABLED && NvProfiler.abSkipBarrier)) {
+                glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+            }
         }
         if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_PRIMARY);
 
@@ -393,13 +398,15 @@ public class RenderPipeline {
         glColorMask(true, true, true, true);
 
         //glMemoryBarrier(GL_SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        //One barrier for both consumers: the SSBO writes of the section raster feed the temporal pass (command buffer
+        // read as indirect commands) and the visibility tracking below
+        final boolean temporal = Nvidium.config.enable_temporal_coherence;
+        glMemoryBarrier(temporal ? (GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT) : GL_SHADER_STORAGE_BARRIER_BIT);
 
         prevRegionCount = visibleRegions;
 
         //Do temporal rasterization
-        if (Nvidium.config.enable_temporal_coherence) {
-            glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+        if (temporal) {
             if (abSkipMain) {
                 //profiler A/B: no terrain draw
             } else if (iris) {
@@ -475,6 +482,26 @@ public class RenderPipeline {
             MemoryUtil.memSet(upload, 0, 4*4);
             //glClearNamedBufferSubData(statisticsBuffer.getId(), GL_R32UI, 0, 4 * 4, GL_RED_INTEGER, GL_UNSIGNED_INT, new int[]{0});
         }
+    }
+
+    private boolean lastNoFrustumCull;
+
+    /**
+     * plan2 §1.5: the pack set {@code frustum.culling=false} (Iris then culls nothing on the CPU side, so the region
+     * frustum test already passes everything). Nvidium's region/section box raster is itself an implicit frustum and
+     * occlusion test on uncurved boxes, so terrain a pack bends into view (world curvature) would vanish; with this set
+     * the occlusion shaders mark every non-empty section of every listed region visible. Costs the occlusion cull's
+     * savings, only for such packs. Only called in Iris mode.
+     */
+    private boolean irisNoFrustumCull() {
+        boolean v = me.cortex.nvidium.iris.IrisCompat.shouldDisableFrustumCulling();
+        if (v != lastNoFrustumCull) {
+            lastNoFrustumCull = v;
+            Nvidium.LOGGER.info(v
+                    ? "[Nvidium/Iris] Shaderpack disables frustum culling (frustum.culling=false); occlusion culling of main terrain is off for it"
+                    : "[Nvidium/Iris] Shaderpack frustum culling back on; main terrain occlusion culling restored");
+        }
+        return v;
     }
 
     void enqueueRegionSort(int regionId) {

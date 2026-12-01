@@ -22,7 +22,7 @@ struct nvd_Region {
 
 layout(std140, binding = 0) uniform NvdTaskScene {
     mat4 MVP;                                          //   0
-    ivec4 chunkPosition;                               //  64
+    ivec4 chunkPosition;                               //  64 (.w = flags, see occlusion/scene.glsl; unused here)
     vec4 subchunkOffset;                               //  80
     vec4 fogColour;                                    //  96
 
