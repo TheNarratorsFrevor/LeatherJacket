@@ -62,5 +62,8 @@ dependencies {
     //modImplementation "maven.modrinth:chunks-fade-in:v1.0.3-1.19.4"
     //modImplementation "maven.modrinth:immersiveportals:v2.7.3-mc1.19.4"
     modCompileOnly "maven.modrinth:iris:1.6.11+1.20.1"
+    // Iris bundles these (JiJ) at runtime; the Iris-mode mesh shader converter compiles against the same versions.
+    compileOnly("io.github.douira:glsl-transformer:2.0.0-pre13") { transitive = false }
+    compileOnly("org.antlr:antlr4-runtime:4.11.1") { transitive = false }
 }
 

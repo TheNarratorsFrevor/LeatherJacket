@@ -1,5 +1,7 @@
 package me.cortex.nvidium.iris;
 
+import me.cortex.nvidium.iris.convert.MeshBodyBuilder;
+
 import java.util.List;
 
 /** CONTRACT (owner: converter agent C). See docs/IRIS_CONTRACTS.md section C. */
@@ -14,9 +16,24 @@ public final class MeshShaderConverter {
      */
     public record Result(String body, String fragment, List<String> extensions, int outputSlots) {}
 
-    /** @param irisPatchedVertex Iris-patched (Sodium-transformed) VS; @param irisPatchedFragment Iris-patched FS. */
-    public static Result convert(String irisPatchedVertex, String irisPatchedFragment) throws UnsupportedPackException {
-        throw new UnsupportedPackException("MeshShaderConverter not implemented");
+    /**
+     * Converts Iris's Sodium-patched vertex shader into the mesh-shader body described by the contract.
+     * Synchronized (glsl-transformer's build-session state is not designed for concurrent use). Never throws anything but {@link UnsupportedPackException}
+     * (any parser / transformer failure, or a missing glsl-transformer at runtime, is wrapped).
+     *
+     * @param irisPatchedVertex Iris-patched (Sodium-transformed) VS; @param irisPatchedFragment Iris-patched FS.
+     */
+    public static synchronized Result convert(String irisPatchedVertex, String irisPatchedFragment) throws UnsupportedPackException {
+        if (irisPatchedVertex == null) throw new UnsupportedPackException("no vertex shader");
+        if (irisPatchedFragment == null) throw new UnsupportedPackException("no fragment shader");
+        try {
+            return MeshBodyBuilder.build(irisPatchedVertex, irisPatchedFragment);
+        } catch (UnsupportedPackException e) {
+            throw e;
+        } catch (RuntimeException | LinkageError | StackOverflowError e) {
+            throw new UnsupportedPackException("mesh shader conversion failed: " + e, e);
+        }
     }
+
     private MeshShaderConverter() {}
 }
