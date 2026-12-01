@@ -48,7 +48,7 @@ public class NvidiumConfig {
     public boolean shadow_light_face_cull = false;
     /** Caps shadow terrain to a camera-centred box of this many chunks; 0 = off. */
     public int shadow_distance_cap = 0;
-    /** Light-space occlusion cull of shadow sections (experimental, wave 2). */
+    /** Light-space occlusion cull of shadow sections (experimental; ShadowOcclusion.java, docs/IRIS_CONTRACTS.md "Shadow occlusion culling"). */
     public boolean shadow_occlusion_cull = false;
     /** Depth prepass for gbuffer solid terrain (experimental, opt-in; docs/IRIS_CONTRACTS.md "Depth prepass"). */
     public boolean depth_prepass = false;

@@ -8,7 +8,8 @@
 //      [1] h1 = { vec3 lightDir (unit, world axes, terrain -> light); float distanceCapBlocks (+inf = none) }
 //      [2..14] planes[13] (a, b, c, w): inside iff dot(abc, p) + w >= 0, p relative to the camera
 //      flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (nvd_shadowLightFaceDropMask, opaque
-//             task only), bit3 distance cap, bit4 shadow occlusion valid (wave 2, not read here),
+//             task only), bit3 distance cap, bit4 shadow occlusion results valid (nvd_shadowOccluded: scene
+//             offset 144 then points at ShadowOcclusion's private shadow visibility buffer, bit0 = visible),
 //             bit5 profiler section counters (extension; set only with -Dnvidium.profile: statistics_buffer at
 //             scene offset 184 then points at ShadowPass's u32 {drawn, culled} slot; shadow mode never uses it otherwise)
 //    All tests use the FULL 16^3 section box (+NVD_SHADOW_CULL_MARGIN blocks), never the tight geometry box, so
@@ -170,6 +171,17 @@ void nvd_shadowProfileCount(bool culled) {
     } else {
         atomicAdd(nvd_tscene.statistics_buffer, 1);
     }
+}
+
+// ---- opt-in shadow occlusion cull (perf plan §4.3, config shadow_occlusion_cull, cull block flag bit4) ----
+// Only when ShadowOcclusion ran successfully for this shadow frame's command list: nvd_tscene.sectionVisibility is then
+// the PRIVATE shadow visibility buffer (never the main camera's), bit0 = the section box passed the light-space depth
+// test against last frame's visible solid occluders. With bit4 clear nothing is read (strict no-op).
+bool nvd_shadowOccluded(uint sectionId) {
+    if ((floatBitsToUint(nvd_tscene.shadowCull[0].z) & NVD_SC_FLAG_OCCLUSION) == 0u) {
+        return false;
+    }
+    return (uint(nvd_tscene.sectionVisibility[sectionId]) & 1u) == 0u;
 }
 
 // Hook called by both task shaders in shadow mode only (nvd_tscene.shadowCull is only valid in the shadow scene).

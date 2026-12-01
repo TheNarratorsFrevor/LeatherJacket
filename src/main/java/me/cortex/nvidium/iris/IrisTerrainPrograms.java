@@ -331,6 +331,58 @@ public class IrisTerrainPrograms {
         return built;
     }
 
+    // ---- shadow occlusion gating (perf plan §4.3) ----
+    // Shadow occlusion culling removes hidden shadow geometry, which is only invisible if the pack's shadow programs have
+    // no side effects beyond depth/colour of the frontmost fragment. Image stores/atomics (voxelization), SSBO writes and
+    // atomic counters run for hidden fragments too, so any of them in a shadow stage disables occlusion for the pack.
+    private static final Pattern SHADOW_SIDE_EFFECT = Pattern.compile(
+            "\\b(imageStore|imageAtomic\\w*|atomicCounter\\w*|atomic(Add|Min|Max|And|Or|Xor|Exchange|CompSwap))\\s*\\("
+            + "|\\bbuffer\\s+\\w+\\s*\\{"
+            + "|\\bstd430\\b");
+    private String shadowSideEffect;
+    private boolean shadowSideEffectResolved;
+
+    /** null if the pack's shadow stages look side-effect free, else a short reason. Scanned once per pipeline. */
+    public String shadowOcclusionBlocker() {
+        if (!shadowSideEffectResolved) {
+            shadowSideEffectResolved = true;
+            String why = null;
+            try {
+                if (shadowOpaque == null && shadowTranslucent == null) {
+                    why = "the pack has no shadow terrain programs";
+                } else {
+                    String[][] stages = {
+                            {"shadow vertex", opt(stp.getShadowVertexShaderSource())},
+                            {"shadow cutout fragment", opt(stp.getShadowCutoutFragmentShaderSource())},
+                            {"shadow fragment", opt(stp.getShadowFragmentShaderSource())},
+                            {"shadow geometry", opt(stp.getShadowGeometryShaderSource())},
+                    };
+                    for (String[] st : stages) {
+                        if (st[1] == null) continue;
+                        var m = SHADOW_SIDE_EFFECT.matcher(st[1]);
+                        if (m.find()) {
+                            why = "the " + st[0] + " shader has side effects ('" + m.group().trim() + "')";
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                why = "could not read the pack's shadow shader sources (" + t + ")";
+            }
+            shadowSideEffect = why;
+            if (why != null) {
+                Nvidium.LOGGER.info("[LeatherJacket/Iris] Shadow occlusion culling unavailable for pack '{}': {}", safePackName(), why);
+            }
+        }
+        return shadowSideEffect;
+    }
+
+    /** {@link #shadowOcclusionBlocker()} of the currently cached programs; "no Iris terrain programs" if none. */
+    public static String currentShadowOcclusionBlocker() {
+        IrisTerrainPrograms p = cached;
+        return p == null ? "no Iris terrain programs" : p.shadowOcclusionBlocker();
+    }
+
     /** Split status of the currently cached programs, or null if none are built. Never throws. */
     public static String currentSplitStatus() {
         IrisTerrainPrograms p = cached;

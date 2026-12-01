@@ -80,7 +80,7 @@ void main() {
 
     quadCount = uint((nvd_tscene.sectionData[sectionId].renderRanges.w>>16)&0xFFFF);
 
-    if (shadow && (((header.y >> 17) & 1) != 0 || quadCount == 0u || nvd_sectionOutsideClip(header, chunk))) {
+    if (shadow && (((header.y >> 17) & 1) != 0 || quadCount == 0u || nvd_sectionOutsideClip(header, chunk) || nvd_shadowOccluded(sectionId))) {
         quadCount = 0;
         gl_TaskCountNV = 0;
         return;

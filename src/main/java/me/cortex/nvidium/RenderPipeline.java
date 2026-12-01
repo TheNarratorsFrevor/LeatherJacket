@@ -65,6 +65,7 @@ public class RenderPipeline {
     //Iris mode only (lazily created, never touched on the vanilla path)
     private IrisTerrainRasterizer irisTerrainRasterizer;
     private ShadowPass shadowPass;
+    private ShadowOcclusion shadowOcclusion;//opt-in shadow_occlusion_cull; created lazily, frees itself when off
 
     private final IDeviceMappedBuffer sceneUniform;
     static final int SCENE_SIZE = (int) alignUp(4*4*4+4*4+4*4+4+4*4+4*4+8*7+3*4+3+4, 2);
@@ -636,7 +637,7 @@ public class RenderPipeline {
                 regionSortingList.getDeviceAddress(),
                 sectionManager.terrainAreana.buffer.getDeviceAddress(),
                 statisticsBuffer == null ? 0 : statisticsBuffer.getDeviceAddress(),
-                frameId - 1));
+                frameId - 1), shadowOcclusionVisibility(rm.maxRegions()));
         if (NvProfiler.ENABLED) {
             NvProfiler.shadowMark(NvProfiler.SH_OP_PREPARED, translucent);
             NvProfiler.counter(translucent ? NvProfiler.C_SH_TR_CMDS : NvProfiler.C_SH_OP_CMDS, commandCount);
@@ -644,6 +645,13 @@ public class RenderPipeline {
             if (NvProfiler.abSkipShadowTerrain) return;
         }
         if (commandCount == 0) return;
+
+        //Opt-in shadow occlusion (cull flag bit4): opaque call only, before the Iris program's begin() (profiler: part of
+        // the PREPARED -> BEGAN segment); the translucent call of the same shadow frame reuses the result through the
+        // frame cache. Leaves the GL state as it found it; never throws.
+        if (!translucent && shadowOcclusion != null && Nvidium.config.shadow_occlusion_cull) {
+            shadowOcclusion.run(shadowPass, commandCount, crm);
+        }
 
         if (!IrisTerrainRasterizer.begin(program, crm, pass)) return;
         IrisGlState state = IrisGlState.capture();
@@ -666,8 +674,22 @@ public class RenderPipeline {
         IrisGlState.checkErrorsLogOnce(translucent ? "renderShadowIris/translucent" : "renderShadowIris/opaque");
     }
 
+    /** Private shadow visibility buffer address for ShadowPass.prepare (0 unless shadow_occlusion_cull is on and usable). */
+    private long shadowOcclusionVisibility(int maxRegions) {
+        if (shadowOcclusion == null) {
+            if (Nvidium.config == null || !Nvidium.config.shadow_occlusion_cull) return 0;
+            shadowOcclusion = new ShadowOcclusion(SCENE_SIZE, maxRegions);
+        }
+        return shadowOcclusion.visibilityAddressForFrame();
+    }
+
     public void delete() {
         regionVisibilityTracking.delete();
+
+        if (shadowOcclusion != null) {
+            shadowOcclusion.delete();
+            shadowOcclusion = null;
+        }
 
         if (shadowPass != null) {
             shadowPass.delete();
@@ -719,6 +741,9 @@ public class RenderPipeline {
             try {
                 if (shadowPass != null) {
                     shadowPass.addDebugInfo(info);
+                }
+                if (shadowOcclusion != null) {
+                    shadowOcclusion.addDebugInfo(info);
                 }
                 String split = IrisTerrainPrograms.currentSplitStatus();
                 if (split != null) {

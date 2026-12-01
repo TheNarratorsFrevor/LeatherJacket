@@ -120,7 +120,7 @@ there and no Iris task/mesh shader reads offset 160 outside shadow mode.
 | 32 | `vec4 planes[13]` — `(a,b,c,w)`, inside iff `a*x+b*y+c*z+w >= 0`, x/y/z relative to the renderLayer camera |
 
 Flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (consumer: `nvd_shadowLightFaceDropMask`, opaque
-shadow task only), bit3 distance cap, bit4 shadow occlusion results valid (wave 2, never set yet), bit5 profiler section
+shadow task only), bit3 distance cap, bit4 shadow occlusion results valid (set only by `ShadowPass.setOcclusionValid` after `ShadowOcclusion` ran for the current command list; consumer `nvd_shadowOccluded`, both shadow tasks; see "Shadow occlusion culling"), bit5 profiler section
 counters (extension, only with `-Dnvidium.profile`: the SHADOW scene's offset 184 (`statistics_buffer`) then points at a
 u32 `{drawn, culled}` slot owned by `ShadowPass.ProfileCounters`; no shadow-mode task path uses offset 184 otherwise).
 The shader treats `boxHalf`/cap ≥ 1e30 as "none".
@@ -224,3 +224,48 @@ depth func) and restored; skipped for the pass (warn-once) unless depth test + w
 Iris depth state is otherwise never touched; `IrisGlState.capture/restore` still wraps the whole pass. Failures disable the
 prepass for the pipeline (log once) and fall back to the normal path. Shadow passes never get a prepass.
 Status: `IrisTerrainPrograms.currentPrepassStatus()`, F3 line `LJ depth prepass: …`.
+
+
+## Shadow occlusion culling (perf plan §4.3, config `shadow_occlusion_cull`, default off, experimental)
+Owner: G — `ShadowOcclusion.java`, `occlusion/shadow/*`, `nvd_shadowOccluded` in `task_shadow_cull.glsl`, the bit4/offset-144
+plumbing in `ShadowPass`. With the option off: no `ShadowOcclusion` resources exist (freed when toggled off), `prepare` writes
+the same scene/cull block as before (offset 144 = main section visibility, flags without bit4, the Iris kind is read only for
+section cull), and `nvd_shadowOccluded` returns false after one flag test — a strict no-op.
+
+**Data.** Private, never touching main-camera buffers: shadow section visibility buffer (`maxRegions*256` B, one byte per
+section, `(history << 1) | visible`, zero-initialised), an occlusion scene UBO (copy of the shadow scene's first `SCENE_SIZE`
+bytes with MVP replaced and offset 144 = the shadow visibility buffer), two `DEPTH_COMPONENT32F` targets (raw + dilated),
+1024² (shadow half plane ≤ 192 blocks) or 2048². With the option on, the SHADOW scene's offset 144 points at the shadow
+visibility buffer (part of the frame cache key); shadow tasks read it only while bit4 is set.
+
+**Per shadow frame** (`RenderPipeline.renderShadowIris0`, opaque call only, after `prepare`, before the Iris `begin()`; GL
+state captured and restored: FB bindings, viewport, scissor/cull/blend/polygon-offset enables, depth test/mask/func, colour
+mask, program, representative test off):
+1. Occluders (`occluder_task.glsl` + `occluder_mesh.glsl` + empty FS, MDI over the shadow command list): solid quads only
+   (split class 1 whole; class 3 solid part per facing from the split record; classes 0/2 none) of sections with shadow
+   visibility bit0 set (last shadow frame) that pass `nvd_sectionOutsideClip` this frame; depth LESS into the raw target,
+   cleared to 1. Matrix: shadow projection rows x/y/w (orthographic only) and a private z row mapping the light-view z
+   range of the command list's region union box ±32 blocks to [-1, 1]. Occluder fragments outside the unsquashed Iris
+   shadow depth range (uniform `nvd_irisZRow` = row 2 of the Iris shadow MVP; |z| > 1 ⇒ discard) are dropped: an occluder
+   the pack map would clip (e.g. a mountain more than ~100 blocks towards the sun) must not hide what the map still holds.
+2. Dilation (`dilate_mesh.glsl` full-screen triangle + `dilate.frag`, bindless sampler of the raw target): 3×3 max into the
+   dilated target (depth func ALWAYS).
+3. Test (`test_mesh.glsl` + `test.frag`, MDI over the same command list, depth LEQUAL, no writes,
+   `GL_REPRESENTATIVE_FRAGMENT_TEST_NV`, early fragment tests): tight section geometry box + 2 blocks; any corner outside the
+   clip volume ⇒ visible; empty/hidden ⇒ 0; otherwise the mesh clears bit0 and any passing fragment writes
+   `(history << 1) | 1`. Then `glMemoryBarrier(SHADER_STORAGE | SHADER_GLOBAL_ACCESS_NV)` and `setOcclusionValid(true)`
+   (4-byte in-place update of the flags word). The translucent shadow call reuses the cached command list and the result.
+
+**Auto-off** (status string, F3 `LJ shadow occlusion: …`; bit4 cleared): light-face cull on (the pack map then stores back
+faces, which the culled sections would provide), Iris frustum kind ≠ `AdvancedShadowCullingFrustum`, non-orthographic shadow
+projection, pack shadow VS/FS/GS with `imageStore`/`imageAtomic*`/`atomic*(`/`atomicCounter*`/SSBO (`buffer X {`, `std430`)
+(`IrisTerrainPrograms.shadowOcclusionBlocker`, scanned once per pipeline), no region bounds. Any exception or GL error
+(checked on the first run and on checked passes) disables it, frees everything and logs once; toggling the option off and
+on retries.
+
+**Known limits.** Occluders are solid quads the pack *should* draw: a pack that discards solid shadow fragments by material
+(BSL "disable" blocks, Complementary's distance-fade dither near the shadow edge) can leak light into culled-away underground
+areas there. Sub-texel gaps narrower than one texel centre can be missed by both rasterizations (the dilation keeps any
+resolved gap open). Geometry outside the undistorted shadow square is never culled (its boxes are forced visible), so cascaded/tiled
+layouts that draw beyond the square keep it; occlusion along the light direction does not depend on the x/y mapping.
+

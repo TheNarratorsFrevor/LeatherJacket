@@ -267,8 +267,8 @@ void main() {
             gl_TaskCountNV = 0;
             return;
         }
-        //Runtime shadow cull block (Iris frustum / distance cap / XY clip) or the legacy compile-time clip test
-        bool shCulled = nvd_sectionOutsideClip(header, chunk);
+        //Runtime shadow cull block (Iris frustum / distance cap / XY clip / opt-in occlusion) or the legacy compile-time clip test
+        bool shCulled = nvd_sectionOutsideClip(header, chunk) || nvd_shadowOccluded(sectionId);
         if (shCount) {
             nvd_shadowProfileCount(shCulled);
         }

@@ -161,7 +161,7 @@ public class ConfigGuiBuilder {
     //Wave-2 opt-ins: the GUI only enables a toggle once its implementation is merged. Flip to true when it lands
     // (the config field itself always exists and persists).
     static final boolean LIGHT_FACE_CULL_AVAILABLE = true;
-    static final boolean SHADOW_OCCLUSION_CULL_AVAILABLE = false;
+    static final boolean SHADOW_OCCLUSION_CULL_AVAILABLE = true;
     static final boolean DEPTH_PREPASS_AVAILABLE = true;
 
     private static OptionImpl<NvidiumConfig, Boolean> tick(String key, OptionImpact impact, boolean available,

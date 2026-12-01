@@ -39,7 +39,9 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  *   +0   vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
  *   +16  vec4 h1 = { vec3 lightDir (world axes, unit, terrain -> light); float distanceCapBlocks (+inf = none) }
  *   +32  vec4 planes[13]  (a,b,c,w; inside iff dot(abc, p) + w >= 0, p camera-relative to the renderLayer camera)
- *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid,
+ *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid
+ *          (set only by {@link #setOcclusionValid} after ShadowOcclusion ran for this command list; scene offset 144
+ *          then points at ShadowOcclusion's private shadow visibility buffer instead of the main one),
  *          bit5 profiler section counters (extension, only with -Dnvidium.profile; scene offset 184 then points at a
  *          u32 {drawn, culled} slot of {@link ProfileCounters} instead of the main statistics buffer, which no
  *          shadow-mode task path uses)
@@ -91,6 +93,7 @@ final class ShadowPass {
     private int keyCfgFlags;
     private float keyCfgSlack;
     private int keyCfgCap;
+    private long keyOccVis;
     private float keyFogStart, keyFogEnd, keyFogR, keyFogG, keyFogB, keyFogA;
     private int keyFogShape;
 
@@ -101,6 +104,12 @@ final class ShadowPass {
     private long statCacheHits, statBuilds;
 
     private boolean deleted;
+
+    // ---- shadow occlusion (opt-in) ----
+    /** Flags word as currently uploaded to the GPU cull block (bit4 patched in place by setOcclusionValid). */
+    private int gpuFlags;
+    /** Camera-relative union box of the regions in the last built command list (valid when lastCount > 0). */
+    private final float[] relBounds = new float[6];
 
     /** Profiler-only GPU section counters; null unless -Dnvidium.profile (or after a failure). */
     private ProfileCounters profileCounters;
@@ -158,6 +167,9 @@ final class ShadowPass {
         if (cfg.shadow_clip_xy) f |= FLAG_XY_CLIP;
         if (cfg.shadow_light_face_cull) f |= FLAG_LIGHT_FACE_CULL;
         if (cfg.shadow_distance_cap > 0) f |= FLAG_DISTANCE_CAP;
+        //Here bit4 means "occlusion requested" (cache key + kind read); the uploaded flags never carry it, only
+        // setOcclusionValid(true) sets it on the GPU after ShadowOcclusion ran for the command list
+        if (cfg.shadow_occlusion_cull) f |= FLAG_SHADOW_OCCLUSION_VALID;
         return f;
     }
 
@@ -169,8 +181,9 @@ final class ShadowPass {
     }
 
     private boolean cacheHit(RegionManager rm, Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz,
-                             MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor) {
+                             MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, long occVis) {
         return this.cacheValid
+                && this.keyOccVis == occVis
                 && this.keyFrameId == refs.lastFrameId()
                 && this.keyViewport == vp
                 && this.keyMutations == rm.mutationCount()
@@ -186,8 +199,9 @@ final class ShadowPass {
     }
 
     private void storeKey(RegionManager rm, Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz,
-                          MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, int count) {
+                          MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, long occVis, int count) {
         this.cacheValid = true;
+        this.keyOccVis = occVis;
         this.cachedCount = count;
         this.keyFrameId = refs.lastFrameId();
         this.keyViewport = vp;
@@ -236,6 +250,16 @@ final class ShadowPass {
      * @return number of region commands written (0 = nothing to draw)
      */
     int prepare(RegionManager rm, Viewport shadowViewport, ChunkRenderMatrices crm, double px, double py, double pz, MainSceneRefs refs) {
+        return prepare(rm, shadowViewport, crm, px, py, pz, refs, 0);
+    }
+
+    /**
+     * @param occlusionVisibility GPU address of ShadowOcclusion's private shadow visibility buffer, or 0. Only used
+     *        while shadow_occlusion_cull is on: it then replaces the (unused in shadow mode) main section visibility
+     *        pointer at scene offset 144. The flags never carry bit4 after a build; see {@link #setOcclusionValid}.
+     */
+    int prepare(RegionManager rm, Viewport shadowViewport, ChunkRenderMatrices crm, double px, double py, double pz, MainSceneRefs refs,
+                long occlusionVisibility) {
         if (this.deleted) return 0;
 
         NvidiumConfig cfg = Nvidium.config;
@@ -244,7 +268,9 @@ final class ShadowPass {
         int cap = Math.max(0, cfg.shadow_distance_cap);
         float[] fogColor = RenderSystem.getShaderFogColor();
 
-        if (cacheHit(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor)) {
+        //Shadow occlusion visibility buffer for scene offset 144 (0 = occlusion not requested / not available)
+        long occVis = (cfgFlags & FLAG_SHADOW_OCCLUSION_VALID) != 0 ? occlusionVisibility : 0;
+        if (cacheHit(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis)) {
             this.statCacheHits++;
             return this.cachedCount;
         }
@@ -252,20 +278,22 @@ final class ShadowPass {
 
         // ---- gather culling inputs ----
         int kind = IrisShadowCullData.KIND_UNSUPPORTED;
-        if ((cfgFlags & FLAG_IRIS_CULL) != 0) {
+        //The kind is also read when only occlusion is requested (it is gated on Iris's default frustum)
+        if ((cfgFlags & (FLAG_IRIS_CULL | FLAG_SHADOW_OCCLUSION_VALID)) != 0) {
             kind = this.cullData.read(((IViewportTest) (Object) shadowViewport).nvidium$getFrustum());
         }
         this.statKind = kind;
-        if (kind == IrisShadowCullData.KIND_CULL_EVERYTHING) {
+        if (kind == IrisShadowCullData.KIND_CULL_EVERYTHING && (cfgFlags & FLAG_IRIS_CULL) != 0) {
             //Iris renders no terrain at all with this frustum
             this.statFlags = cfgFlags;
             this.statRegionsTested = this.statRegionsDrawn = this.statCulledFrustum = this.statCulledCap = this.statCulledXY = 0;
-            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, 0);
+            this.gpuFlags = 0;
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, 0);
             return 0;
         }
 
-        int flags = cfgFlags & ~FLAG_IRIS_CULL;
-        if (kind == IrisShadowCullData.KIND_ADVANCED || kind == IrisShadowCullData.KIND_BOX) {
+        int flags = cfgFlags & ~(FLAG_IRIS_CULL | FLAG_SHADOW_OCCLUSION_VALID);
+        if ((cfgFlags & FLAG_IRIS_CULL) != 0 && (kind == IrisShadowCullData.KIND_ADVANCED || kind == IrisShadowCullData.KIND_BOX)) {
             flags |= FLAG_IRIS_CULL;
         }
         this.statFlags = flags;
@@ -280,6 +308,9 @@ final class ShadowPass {
         int count = 0;
         int tested = 0, culledFrustum = 0, culledCap = 0, culledXY = 0;
         int maxIdx = Math.min(rm.maxRegionIndex(), this.maxRegions);
+        final boolean trackBounds = occVis != 0;
+        float bMinX = Float.POSITIVE_INFINITY, bMinY = Float.POSITIVE_INFINITY, bMinZ = Float.POSITIVE_INFINITY;
+        float bMaxX = Float.NEGATIVE_INFINITY, bMaxY = Float.NEGATIVE_INFINITY, bMaxZ = Float.NEGATIVE_INFINITY;
         for (int i = 0; i < maxIdx; i++) {
             if (!rm.regionExists(i)) continue;
             int sections = rm.regionCommandCount(i);
@@ -307,6 +338,11 @@ final class ShadowPass {
                     continue;
                 }
             }
+            if (trackBounds) {
+                float rx = (float) (rm.regionBlockX(i) - px), ry = (float) (rm.regionBlockY(i) - py), rz = (float) (rm.regionBlockZ(i) - pz);
+                bMinX = Math.min(bMinX, rx); bMinY = Math.min(bMinY, ry); bMinZ = Math.min(bMinZ, rz);
+                bMaxX = Math.max(bMaxX, rx + 128); bMaxY = Math.max(bMaxY, ry + 64); bMaxZ = Math.max(bMaxZ, rz + 128);
+            }
             long cmd = this.commandScratch + count * 8L;
             MemoryUtil.memPutInt(cmd, sections);
             MemoryUtil.memPutInt(cmd + 4, i << 8);
@@ -318,9 +354,12 @@ final class ShadowPass {
         this.statCulledFrustum = culledFrustum;
         this.statCulledCap = culledCap;
         this.statCulledXY = culledXY;
+        this.relBounds[0] = bMinX; this.relBounds[1] = bMinY; this.relBounds[2] = bMinZ;
+        this.relBounds[3] = bMaxX; this.relBounds[4] = bMaxY; this.relBounds[5] = bMaxZ;
 
         if (count == 0) {
-            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, 0);
+            this.gpuFlags = 0;
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, 0);
             return 0;
         }
 
@@ -358,7 +397,9 @@ final class ShadowPass {
             addr += 8;
             MemoryUtil.memPutLong(addr, refs.regionVisibility());
             addr += 8;
-            MemoryUtil.memPutLong(addr, refs.sectionVisibility());
+            //144: main section visibility (unused by every shadow-mode task path), or with occlusion requested the
+            // private shadow visibility buffer (read by nvd_shadowOccluded only while flag bit4 is set)
+            MemoryUtil.memPutLong(addr, occVis != 0 ? occVis : refs.sectionVisibility());
             addr += 8;
             MemoryUtil.memPutLong(addr, this.commandAddress);//terrainCommandBuffer -> shadow command list
             addr += 8;
@@ -385,7 +426,8 @@ final class ShadowPass {
 
         nglNamedBufferSubData(this.commandBuffer, 0, count * 8L, this.commandScratch);
         nglNamedBufferSubData(this.sceneBuffer, 0, this.regionListOffset + count * 2L, this.sceneScratch);
-        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, count);
+        this.gpuFlags = flags;
+        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, occVis, count);
         return count;
     }
 
@@ -442,6 +484,44 @@ final class ShadowPass {
         MemoryUtil.memPutFloat(cb + 20, l.y);
         MemoryUtil.memPutFloat(cb + 24, l.z);
         MemoryUtil.memPutFloat(cb + 28, capBlocks);
+    }
+
+    // ---- shadow occlusion support (ShadowOcclusion) ----
+
+    /** CPU copy of the shadow scene as last built (first sceneSize bytes = SceneData layout). */
+    long sceneScratch() {
+        return this.sceneScratch;
+    }
+
+    /** Iris frustum kind of the last build (read when section cull or occlusion is requested). */
+    int lastKind() {
+        return this.statKind;
+    }
+
+    /** Camera-relative union box {minX, minY, minZ, maxX, maxY, maxZ} of the last built command list's regions. */
+    float[] regionBounds() {
+        return this.relBounds;
+    }
+
+    /**
+     * Sets or clears cull block flag bit4 (shadow occlusion results valid) in the uploaded cull block, in place
+     * (4-byte update, no rebuild). Only ShadowOcclusion's opaque-shadow run calls this with true, after it rewrote the
+     * private visibility buffer for exactly the current command list; the translucent shadow call of the same frame
+     * reuses the command list (frame cache) and therefore the result. Any rebuild uploads the flags without bit4.
+     */
+    void setOcclusionValid(boolean valid) {
+        if (this.deleted || !this.cacheValid || this.cachedCount == 0) return;
+        int want = valid ? (this.gpuFlags | FLAG_SHADOW_OCCLUSION_VALID) : (this.gpuFlags & ~FLAG_SHADOW_OCCLUSION_VALID);
+        if (want == this.gpuFlags) return;
+        if (valid && this.keyOccVis == 0) return;//scene offset 144 does not point at the shadow visibility buffer
+        long word = this.sceneScratch + this.cullOffset + 8;
+        MemoryUtil.memPutInt(word, want);
+        nglNamedBufferSubData(this.sceneBuffer, this.cullOffset + 8, 4, word);
+        this.gpuFlags = want;
+    }
+
+    boolean occlusionValid() {
+        return (this.gpuFlags & FLAG_SHADOW_OCCLUSION_VALID) != 0;
     }
 
     // ---- profiler-only shadow section counters ----
@@ -568,7 +648,8 @@ final class ShadowPass {
         info.add("LJ shadow cull: " + IrisShadowCullData.kindName(this.statKind)
                 + ((this.statFlags & FLAG_XY_CLIP) != 0 ? " +xy" : "")
                 + ((this.statFlags & FLAG_DISTANCE_CAP) != 0 ? " +cap" : "")
-                + ((this.statFlags & FLAG_LIGHT_FACE_CULL) != 0 ? " +face" : ""));
+                + ((this.statFlags & FLAG_LIGHT_FACE_CULL) != 0 ? " +face" : "")
+                + ((this.gpuFlags & FLAG_SHADOW_OCCLUSION_VALID) != 0 ? " +occlusion" : ""));
         info.add("LJ shadow regions: " + this.statRegionsDrawn + "/" + this.statRegionsTested
                 + " (frustum -" + this.statCulledFrustum + ", cap -" + this.statCulledCap + ", xy -" + this.statCulledXY
                 + ") builds " + this.statBuilds + " reuse " + this.statCacheHits);
