@@ -307,6 +307,9 @@ public class IrisTerrainPrograms {
         if (Nvidium.config == null || !Nvidium.config.depth_prepass) {
             return "off (config)";
         }
+        if (!Nvidium.config.iris_split_solid) {
+            return "off (needs Separate solid terrain)";
+        }
         if (!"on".equals(prepassStatus)) return prepassStatus;
         if (opaque == null || !opaque.hasPrepass()) return "off (disabled after a runtime error, see log)";
         return prepassStatus;
@@ -339,6 +342,13 @@ public class IrisTerrainPrograms {
             "\\b(imageStore|imageAtomic\\w*|atomicCounter\\w*|atomic(Add|Min|Max|And|Or|Xor|Exchange|CompSwap))\\s*\\("
             + "|\\bbuffer\\s+\\w+\\s*\\{"
             + "|\\bstd430\\b");
+    // Occluders are rasterized at their undisplaced positions, so a shadow vertex/geometry stage that moves solid
+    // geometry by a position-dependent amount (world curvature: y -= dot(xz, xz) / size) can make the occlusion test
+    // wrong by far more than ShadowOcclusion.SLACK_BLOCKS. The sources are already preprocessed with the pack options,
+    // so an option that is off leaves nothing to match. Conservative: a match only disables the opt-in.
+    private static final Pattern SHADOW_DISPLACEMENT = Pattern.compile(
+            "(?i)\\b\\w*curvature\\w*\\b"
+            + "|\\.y\\s*[-+]?=[^;]*\\bdot\\s*\\(\\s*([\\w.]+)\\.xz\\s*,\\s*\\1\\.xz\\s*\\)");
     private String shadowSideEffect;
     private boolean shadowSideEffectResolved;
 
@@ -363,6 +373,15 @@ public class IrisTerrainPrograms {
                         if (m.find()) {
                             why = "the " + st[0] + " shader has side effects ('" + m.group().trim() + "')";
                             break;
+                        }
+                        if (st[0].equals("shadow vertex") || st[0].equals("shadow geometry")) {
+                            var d = SHADOW_DISPLACEMENT.matcher(st[1]);
+                            if (d.find()) {
+                                String g = d.group().trim();
+                                if (g.length() > 60) g = g.substring(0, 60) + "...";
+                                why = "the " + st[0] + " shader displaces terrain, e.g. world curvature ('" + g + "')";
+                                break;
+                            }
                         }
                     }
                 }

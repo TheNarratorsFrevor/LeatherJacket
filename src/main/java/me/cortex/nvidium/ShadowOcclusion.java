@@ -161,29 +161,24 @@ final class ShadowOcclusion {
 
         // ---- gating (all conservative: off = everything drawn, exactly as without the option) ----
         if (cfg.shadow_light_face_cull) {
-            this.status = "off (light-face cull is on)";
-            return false;
+            return refuse("off (light-face cull is on)");
         }
         int kind = sp.lastKind();
         if (kind != IrisShadowCullData.KIND_ADVANCED) {
-            this.status = "off (Iris shadow frustum is " + IrisShadowCullData.kindName(kind) + ", not the default)";
-            return false;
+            return refuse("off (Iris shadow frustum is " + IrisShadowCullData.kindName(kind) + ", not the default)");
         }
         String blocker = IrisTerrainPrograms.currentShadowOcclusionBlocker();
         if (blocker != null) {
-            this.status = "off (" + blocker + ")";
-            return false;
+            return refuse("off (" + blocker + ")");
         }
         Matrix4fc p = crm.projection();
         if (Math.abs(p.m03()) > 1e-6f || Math.abs(p.m13()) > 1e-6f || Math.abs(p.m23()) > 1e-6f || Math.abs(p.m33() - 1.0f) > 1e-6f
                 || !(Math.abs(p.m00()) > 1e-9f) || !Float.isFinite(p.m00())) {
-            this.status = "off (shadow projection is not orthographic)";
-            return false;
+            return refuse("off (shadow projection is not orthographic)");
         }
         float[] b = sp.regionBounds();
         if (!(b[0] <= b[3] && b[1] <= b[4] && b[2] <= b[5]) || !Float.isFinite(b[0] + b[1] + b[2] + b[3] + b[4] + b[5])) {
-            this.status = "off (no region bounds)";
-            return false;
+            return refuse("off (no region bounds)");
         }
 
         // ---- target size: 1024^2 up to a 192-block shadow half plane (<= 0.375 blocks/texel), 2048^2 above ----
@@ -394,6 +389,16 @@ final class ShadowOcclusion {
         glTextureParameteri(t, GL11C.GL_TEXTURE_WRAP_S, org.lwjgl.opengl.GL12C.GL_CLAMP_TO_EDGE);
         glTextureParameteri(t, GL11C.GL_TEXTURE_WRAP_T, org.lwjgl.opengl.GL12C.GL_CLAMP_TO_EDGE);
         return t;
+    }
+
+    //Gating refused this frame: everything is drawn. Also release the (up to ~32 MB) depth targets, which would otherwise
+    // stay allocated while unused (light-face cull on, pack with side effects, non-default Iris frustum, ...); they are
+    // recreated by the next run that passes gating. Only the targets: the small visibility buffer stays (freed by the
+    // config toggle). GL defers the deletes until earlier commands using them have completed.
+    private boolean refuse(String status) {
+        this.status = status;
+        if (this.size != 0) deleteTargets();
+        return false;
     }
 
     private void deleteTargets() {

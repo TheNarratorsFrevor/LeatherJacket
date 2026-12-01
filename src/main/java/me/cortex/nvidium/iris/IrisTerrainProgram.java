@@ -279,8 +279,10 @@ public class IrisTerrainProgram {
         return Nvidium.config == null || Nvidium.config.iris_split_solid;
     }
 
+    //The prepass draws solid quads with the Iris SOLID program, so it is part of the solid/cutout split: turning the
+    // split off (its kill switch) also turns the prepass off.
     private static boolean prepassEnabledByConfig() {
-        return Nvidium.config != null && Nvidium.config.depth_prepass;
+        return Nvidium.config != null && Nvidium.config.depth_prepass && Nvidium.config.iris_split_solid;
     }
 
     /** Depth-only program for the pass begun last, or null (no prepass this pass). Non-null implies

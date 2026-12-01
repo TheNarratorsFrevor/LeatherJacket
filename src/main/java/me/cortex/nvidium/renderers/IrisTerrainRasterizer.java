@@ -240,7 +240,7 @@ public class IrisTerrainRasterizer extends Phase {
                 }
             }
             //Depth prepass pair (gbuffer only, opt-in): built lazily on the first frame it is wanted; off = untouched
-            if (kind == Kind.OPAQUE && Nvidium.config != null && Nvidium.config.depth_prepass) {
+            if (kind == Kind.OPAQUE && Nvidium.config != null && Nvidium.config.depth_prepass && Nvidium.config.iris_split_solid) {
                 programs.ensurePrepass();
             }
             return switch (kind) {

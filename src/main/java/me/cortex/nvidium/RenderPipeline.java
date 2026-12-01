@@ -185,7 +185,11 @@ public class RenderPipeline {
         // renderFrameIris already drained the error queue just before (when this pass is checked), so this only runs
         // when IrisGlState decided this pass is checked (debug_gl_errors on, or the periodic heartbeat window); each
         // glGetError is a driver sync point with NVIDIA threaded optimization
-        if (!iris || IrisGlState.checksActive()) {
+        // Vanilla mode drains the whole queue: in Iris mode most passes skip the drain (heartbeat), so errors raised by
+        // other code can still be queued when the renderer switches back to vanilla without a reload.
+        if (!iris) {
+            IrisGlState.drainErrorsNow();
+        } else if (IrisGlState.checksActive()) {
             glGetError();
         }
         int err;
