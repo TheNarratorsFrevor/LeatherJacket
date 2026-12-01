@@ -1,7 +1,5 @@
 # Nvidium × Iris — frozen contracts
 
-Design: `../../notes/synthesis.md` (scratchpad/notes/synthesis.md). Section numbers (§) below refer to it.
-Supporting reports: scratchpad/notes/{nvidium-pipeline,nvidium-geometry,iris-sodium-render,iris-transform}.md.
 Stack: MC 1.20.1 (yarn 1.20.1+build.10), Sodium 0.5.3, Iris 1.6.11+1.20.1 (compileOnly), Java 17.
 Build: `JAVA_HOME=~/.jdks/jdk-17.0.21.1+2 ./gradlew build --no-daemon -q` → `build/libs/`.
 
@@ -32,7 +30,7 @@ See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
 
 ## GPU data contracts
 
-### A → B: vertex record in Iris mode (§5.1) — 16 B/vertex (`uvec4 V`), 4 vertices per quad, unchanged quad layout/ordering
+### A → B: vertex record in Iris mode — 16 B/vertex (`uvec4 V`), 4 vertices per quad, unchanged quad layout/ordering
 - `V.x` = x u16 | y u16<<16 ; `V.y` bits 0-15 = z u16 ; (positions decode exactly as today: `p*(32/65536) - 8`)
 - `V.y` bits 16-23 = `!separateAo`: `(blockLight8 & 15) | (skyLight8 & 15)<<4` ; `separateAo`: AO byte (0..255)
 - `V.y` bits 24-31 = byte k (k = vertex index in quad 0..3, LSB first) of the 32-bit per-quad word **Q**
@@ -41,7 +39,7 @@ See the stub javadocs in `iris/*.java` — signatures are frozen. Summary:
 - **Q**: bits 0-15 blockId (u16, 0xFFFF = -1) ; 16-17 renderType+1 (0 = none/-1, 1 = 0, 2 = 1) ; 18 mip enable ; 19 alpha-cutoff≠0 ; 20-23 / 24-27 / 28-31 block-local x / y / z (0..15) within the section.
 - In Iris mode the vanilla bits that used to live in `V.y` 16-18 (cutoff idx, mip) are gone: Q bit 18 = mip, Q bit 19 = cutout (0.1 cutoff semantics; the pack FS does its own alpha test anyway).
 
-### B ↔ C: mesh shader composition (§4)
+### B ↔ C: mesh shader composition
 Final mesh source is composed by D in this order:
 1. `#version 460 core`, `#extension GL_NV_mesh_shader : require`, `#extension GL_NV_gpu_shader5 : require`, `#extension GL_NV_shader_buffer_load : enable` (integration: the wrapper's scene UBO has NV pointer members), pack extension lines (`Result.extensions`)
 2. `#define NVD_QUADS_PER_MESHLET <8|4>` (+ `#define NVD_TRANSLUCENT` for translucent/shadowTranslucent, `#define NVD_SHADOW` for shadow programs, `#define NVD_SEPARATE_AO` when `IrisMode.separateAo` — the wrapper decodes vertex byte 6 as AO with it, as light low nibbles without it)
