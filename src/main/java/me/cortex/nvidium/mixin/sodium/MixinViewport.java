@@ -20,4 +20,9 @@ public class MixinViewport implements IViewportTest {
         float floatZ = (float)(intZ - this.transform.intZ) - this.transform.fracZ;
         return this.frustum.testAab(floatX, floatY, floatZ, floatX + size_x, floatY + size_y, floatZ + size_z);
     }
+
+    @Override
+    public Object nvidium$getFrustum() {
+        return this.frustum;
+    }
 }

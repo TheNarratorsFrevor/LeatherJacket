@@ -6,6 +6,9 @@
 // anonymous block would turn MVP, fogStart, fogEnd, chunkPosition, ... into program-global uniform
 // names and collide with pack uniforms of the same name (Iris's fogStart/fogEnd, for example),
 // which fails the link. Access everything through nvd_tscene.<member>.
+//
+// Offset 160 is retyped (vs SceneData.translucencyCommandBuffer): no Iris task/mesh shader reads it in modes 0/1;
+// in the shadow scene ShadowPass points it at the shadow cull block.
 
 struct nvd_Section {
     ivec4 header;
@@ -29,7 +32,9 @@ layout(std140, binding = 0) uniform NvdTaskScene {
     readonly restrict uint8_t *regionVisibility;       // 136
     readonly restrict uint8_t *sectionVisibility;      // 144
     readonly restrict uvec2 *terrainCommandBuffer;     // 152
-    readonly restrict uvec2 *translucencyCommandBuffer;// 160
+    // 160: SHADOW scene only = shadow cull block (ShadowPass, 240 B, see terrain/iris/task_shadow_cull.glsl).
+    //      Main scene: the (unused here) translucency command buffer; never read outside shadow mode.
+    readonly restrict vec4 *shadowCull;                // 160
     readonly restrict uint16_t *sortingRegionList;     // 168
     readonly restrict uvec4 *terrainData;              // 176
     uint32_t *statistics_buffer;                       // 184

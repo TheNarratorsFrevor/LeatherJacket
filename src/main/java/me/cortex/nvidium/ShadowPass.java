@@ -1,15 +1,21 @@
 package me.cortex.nvidium;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import me.cortex.nvidium.config.NvidiumConfig;
+import me.cortex.nvidium.iris.IrisShadowCullData;
 import me.cortex.nvidium.managers.RegionManager;
+import me.cortex.nvidium.sodiumCompat.IViewportTest;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
 import org.joml.Vector3f;
 import org.joml.Vector3i;
 import org.joml.Vector4f;
 import org.joml.Vector4i;
 import org.lwjgl.system.MemoryUtil;
+
+import java.util.List;
 
 import static org.lwjgl.opengl.GL15C.GL_READ_ONLY;
 import static org.lwjgl.opengl.GL15C.glDeleteBuffers;
@@ -22,11 +28,37 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  * both written with glNamedBufferSubData (never through the main upload stream). It never touches any
  * main-camera state of RenderPipeline (prevRegionCount, visibility buffers, command buffers, frameId, sorting).
  *
- * Contains no Iris references.
+ * Culling (perf plan §3.1 / §4.1 / distance cap): regions are tested on the CPU (Iris frustum through the Sodium viewport,
+ * plus the optional distance cap and light-space XY clip on the region box); sections of surviving regions are tested
+ * on the GPU in terrain/iris/task_shadow_cull.glsl against the "shadow cull block" written here (layout below, frozen
+ * perf contract), whose address is stored at scene offset 160 of the SHADOW scene only.
+ *
+ * <pre>
+ * cull block (240 B, 16 B aligned, directly after the scene data; region index list follows it):
+ *   +0   vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
+ *   +16  vec4 h1 = { vec3 lightDir (world axes, unit, terrain -> light); float distanceCapBlocks (+inf = none) }
+ *   +32  vec4 planes[13]  (a,b,c,w; inside iff dot(abc, p) + w >= 0, p camera-relative to the renderLayer camera)
+ *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid
+ * </pre>
+ *
+ * The command list + scene are built once per shadow frame and reused for the translucent shadow call (§3.2 frame
+ * cache, keyed on every input). No compile-time Iris references (IrisShadowCullData uses name-based reflection).
  */
 final class ShadowPass {
+    // ---- shadow cull block contract (see class javadoc) ----
+    static final int CULL_BLOCK_SIZE = 32 + IrisShadowCullData.MAX_PLANES * 16;//240
+    static final int FLAG_IRIS_CULL = 1;
+    static final int FLAG_XY_CLIP = 1 << 1;
+    static final int FLAG_LIGHT_FACE_CULL = 1 << 2;
+    static final int FLAG_DISTANCE_CAP = 1 << 3;
+    static final int FLAG_SHADOW_OCCLUSION_VALID = 1 << 4;
+    /** Extra margin (blocks) the GPU test adds around the full 16^3 section box; CPU region tests use the same. */
+    static final float CULL_MARGIN = 0.5f;
+
     private final int sceneSize;
     private final int maxRegions;
+    private final int cullOffset;
+    private final int regionListOffset;
 
     private final int sceneBuffer;
     private final long sceneAddress;
@@ -37,13 +69,41 @@ final class ShadowPass {
     private final long sceneScratch;
     private final long commandScratch;
 
+    private final IrisShadowCullData cullData = new IrisShadowCullData();
+    private final Matrix4f mvp = new Matrix4f();
+    private final Vector3f lightDir = new Vector3f();
+
+    // ---- §3.2 frame cache: inputs of the last successful prepare ----
+    private boolean cacheValid;
+    private int cachedCount;
+    private int keyFrameId;
+    private Viewport keyViewport;
+    private int keyMutations;
+    private double keyX, keyY, keyZ;
+    private final Matrix4f keyProjection = new Matrix4f();
+    private final Matrix4f keyModelView = new Matrix4f();
+    private MainSceneRefs keyRefs;
+    private int keyCfgFlags;
+    private float keyCfgSlack;
+    private int keyCfgCap;
+    private float keyFogStart, keyFogEnd, keyFogR, keyFogG, keyFogB, keyFogA;
+    private int keyFogShape;
+
+    // ---- debug counters (last built frame) ----
+    private int statKind = IrisShadowCullData.KIND_UNSUPPORTED;
+    private int statFlags;
+    private int statRegionsTested, statRegionsDrawn, statCulledFrustum, statCulledCap, statCulledXY;
+    private long statCacheHits, statBuilds;
+
     private boolean deleted;
 
     ShadowPass(int sceneSize, int maxRegions) {
         this.sceneSize = sceneSize;
         this.maxRegions = maxRegions;
+        this.cullOffset = (sceneSize + 15) & ~15;
+        this.regionListOffset = this.cullOffset + CULL_BLOCK_SIZE;
 
-        long sceneBytes = sceneSize + maxRegions * 2L;
+        long sceneBytes = this.regionListOffset + maxRegions * 2L;
         long commandBytes = maxRegions * 8L;
 
         this.sceneBuffer = glCreateBuffers();
@@ -83,34 +143,175 @@ final class ShadowPass {
     record MainSceneRefs(long regionData, long sectionData, long regionVisibility, long sectionVisibility,
                          long sortingRegionList, long terrainData, long statistics, int lastFrameId) {}
 
+    private static int configFlags(NvidiumConfig cfg) {
+        int f = 0;
+        if (cfg.shadow_section_cull) f |= FLAG_IRIS_CULL;
+        if (cfg.shadow_clip_xy) f |= FLAG_XY_CLIP;
+        if (cfg.shadow_light_face_cull) f |= FLAG_LIGHT_FACE_CULL;
+        if (cfg.shadow_distance_cap > 0) f |= FLAG_DISTANCE_CAP;
+        return f;
+    }
+
+    private static float sanitizedSlack(NvidiumConfig cfg) {
+        float s = cfg.shadow_clip_slack;
+        //Never shrink the clip square (slack < 1 would cull visible casters); clamp absurd values
+        if (!(s >= 1.0f)) return 1.0f;//also catches NaN
+        return Math.min(s, 16.0f);
+    }
+
+    private boolean cacheHit(RegionManager rm, Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz,
+                             MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor) {
+        return this.cacheValid
+                && this.keyFrameId == refs.lastFrameId()
+                && this.keyViewport == vp
+                && this.keyMutations == rm.mutationCount()
+                && this.keyX == px && this.keyY == py && this.keyZ == pz
+                && this.keyCfgFlags == cfgFlags && this.keyCfgSlack == slack && this.keyCfgCap == cap
+                && this.keyRefs.equals(refs)
+                && this.keyProjection.equals(crm.projection())
+                && this.keyModelView.equals(crm.modelView())
+                && this.keyFogStart == RenderSystem.getShaderFogStart()
+                && this.keyFogEnd == RenderSystem.getShaderFogEnd()
+                && this.keyFogShape == RenderSystem.getShaderFogShape().getId()
+                && this.keyFogR == fogColor[0] && this.keyFogG == fogColor[1] && this.keyFogB == fogColor[2] && this.keyFogA == fogColor[3];
+    }
+
+    private void storeKey(RegionManager rm, Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz,
+                          MainSceneRefs refs, int cfgFlags, float slack, int cap, float[] fogColor, int count) {
+        this.cacheValid = true;
+        this.cachedCount = count;
+        this.keyFrameId = refs.lastFrameId();
+        this.keyViewport = vp;
+        this.keyMutations = rm.mutationCount();
+        this.keyX = px; this.keyY = py; this.keyZ = pz;
+        this.keyCfgFlags = cfgFlags; this.keyCfgSlack = slack; this.keyCfgCap = cap;
+        this.keyRefs = refs;
+        this.keyProjection.set(crm.projection());
+        this.keyModelView.set(crm.modelView());
+        this.keyFogStart = RenderSystem.getShaderFogStart();
+        this.keyFogEnd = RenderSystem.getShaderFogEnd();
+        this.keyFogShape = RenderSystem.getShaderFogShape().getId();
+        this.keyFogR = fogColor[0]; this.keyFogG = fogColor[1]; this.keyFogB = fogColor[2]; this.keyFogA = fogColor[3];
+    }
+
     /**
-     * Builds the shadow command list (CPU frustum test of every live region against the shadow viewport) and the
-     * shadow scene UBO, and uploads both. The caller must have committed pending region/section/geometry uploads
-     * so the CPU region state matches the GPU copy.
+     * Light-space XY clip of a camera-relative box against the shadow projection square (perf plan §4.1). Homogeneous
+     * test (valid for ortho and the legacy perspective shadow projection): culled only if all 8 corners are outside the
+     * same x or y plane, |c| <= slack * w. Z is never tested (packs squash depth to keep sun-side casters).
+     */
+    private static boolean outsideXY(Matrix4fc m, float slack, float lx, float ly, float lz, float hx, float hy, float hz) {
+        int outside = 0xF;
+        for (int i = 0; i < 8 && outside != 0; i++) {
+            float x = (i & 1) != 0 ? hx : lx;
+            float y = (i & 2) != 0 ? hy : ly;
+            float z = (i & 4) != 0 ? hz : lz;
+            float cx = m.m00() * x + m.m10() * y + m.m20() * z + m.m30();
+            float cy = m.m01() * x + m.m11() * y + m.m21() * z + m.m31();
+            float cw = m.m03() * x + m.m13() * y + m.m23() * z + m.m33();
+            float w = cw * slack;
+            int o = 0;
+            if (cx < -w) o |= 1;
+            if (cx > w) o |= 2;
+            if (cy < -w) o |= 4;
+            if (cy > w) o |= 8;
+            outside &= o;
+        }
+        return outside != 0;
+    }
+
+    /**
+     * Builds the shadow command list (CPU test of every live region against the shadow viewport, plus the optional
+     * distance cap / XY clip) and the shadow scene UBO + cull block, and uploads them. Reuses the previous result
+     * without any upload when every input is unchanged (opaque -> translucent call of the same shadow frame).
+     * The caller must have committed pending region/section/geometry uploads so the CPU region state matches the GPU.
      * @return number of region commands written (0 = nothing to draw)
      */
     int prepare(RegionManager rm, Viewport shadowViewport, ChunkRenderMatrices crm, double px, double py, double pz, MainSceneRefs refs) {
         if (this.deleted) return 0;
 
+        NvidiumConfig cfg = Nvidium.config;
+        int cfgFlags = configFlags(cfg);
+        float slack = sanitizedSlack(cfg);
+        int cap = Math.max(0, cfg.shadow_distance_cap);
+        float[] fogColor = RenderSystem.getShaderFogColor();
+
+        if (cacheHit(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor)) {
+            this.statCacheHits++;
+            return this.cachedCount;
+        }
+        this.statBuilds++;
+
+        // ---- gather culling inputs ----
+        int kind = IrisShadowCullData.KIND_UNSUPPORTED;
+        if ((cfgFlags & FLAG_IRIS_CULL) != 0) {
+            kind = this.cullData.read(((IViewportTest) (Object) shadowViewport).nvidium$getFrustum());
+        }
+        this.statKind = kind;
+        if (kind == IrisShadowCullData.KIND_CULL_EVERYTHING) {
+            //Iris renders no terrain at all with this frustum
+            this.statFlags = cfgFlags;
+            this.statRegionsTested = this.statRegionsDrawn = this.statCulledFrustum = this.statCulledCap = this.statCulledXY = 0;
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, 0);
+            return 0;
+        }
+
+        int flags = cfgFlags & ~FLAG_IRIS_CULL;
+        if (kind == IrisShadowCullData.KIND_ADVANCED || kind == IrisShadowCullData.KIND_BOX) {
+            flags |= FLAG_IRIS_CULL;
+        }
+        this.statFlags = flags;
+        float capBlocks = cap > 0 ? cap * 16.0f : Float.POSITIVE_INFINITY;
+
+        this.mvp.set(crm.projection()).mul(crm.modelView());
+
         Vector3i blockPos = new Vector3i(((int)Math.floor(px)), ((int)Math.floor(py)), ((int)Math.floor(pz)));
         Vector3i chunkPos = new Vector3i(blockPos.x>>4,blockPos.y>>4,blockPos.z>>4);
 
-        //Region command list + region index list (UBO tail)
+        //Region command list + region index list (after the cull block)
         int count = 0;
+        int tested = 0, culledFrustum = 0, culledCap = 0, culledXY = 0;
         int maxIdx = Math.min(rm.maxRegionIndex(), this.maxRegions);
         for (int i = 0; i < maxIdx; i++) {
             if (!rm.regionExists(i)) continue;
             int sections = rm.regionCommandCount(i);
             if (sections == 0) continue;
-            if (!rm.isRegionVisible(shadowViewport, i)) continue;
+            tested++;
+            if (!rm.isRegionVisible(shadowViewport, i)) {
+                culledFrustum++;
+                continue;
+            }
+            if ((flags & (FLAG_DISTANCE_CAP | FLAG_XY_CLIP)) != 0) {
+                //Camera-relative region box with the same margin the GPU uses for sections
+                float lx = (float) (rm.regionBlockX(i) - px) - CULL_MARGIN;
+                float ly = (float) (rm.regionBlockY(i) - py) - CULL_MARGIN;
+                float lz = (float) (rm.regionBlockZ(i) - pz) - CULL_MARGIN;
+                float hx = lx + 128 + 2 * CULL_MARGIN;
+                float hy = ly + 64 + 2 * CULL_MARGIN;
+                float hz = lz + 128 + 2 * CULL_MARGIN;
+                if ((flags & FLAG_DISTANCE_CAP) != 0
+                        && (lx > capBlocks || ly > capBlocks || lz > capBlocks || hx < -capBlocks || hy < -capBlocks || hz < -capBlocks)) {
+                    culledCap++;
+                    continue;
+                }
+                if ((flags & FLAG_XY_CLIP) != 0 && outsideXY(this.mvp, slack, lx, ly, lz, hx, hy, hz)) {
+                    culledXY++;
+                    continue;
+                }
+            }
             long cmd = this.commandScratch + count * 8L;
             MemoryUtil.memPutInt(cmd, sections);
             MemoryUtil.memPutInt(cmd + 4, i << 8);
-            MemoryUtil.memPutShort(this.sceneScratch + this.sceneSize + count * 2L, (short) i);
+            MemoryUtil.memPutShort(this.sceneScratch + this.regionListOffset + count * 2L, (short) i);
             count++;
         }
+        this.statRegionsTested = tested;
+        this.statRegionsDrawn = count;
+        this.statCulledFrustum = culledFrustum;
+        this.statCulledCap = culledCap;
+        this.statCulledXY = culledXY;
 
         if (count == 0) {
+            storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, 0);
             return 0;
         }
 
@@ -120,8 +321,7 @@ final class ShadowPass {
             delta.negate();
             long addr = this.sceneScratch;
             MemoryUtil.memSet(addr, 0, this.sceneSize);
-            new Matrix4f(crm.projection())
-                    .mul(crm.modelView())
+            new Matrix4f(this.mvp)
                     .translate(delta)
                     .getToAddress(addr);
             addr += 4*4*4;
@@ -129,9 +329,9 @@ final class ShadowPass {
             addr += 16;
             new Vector4f(delta,0).getToAddress(addr);
             addr += 16;
-            new Vector4f(RenderSystem.getShaderFogColor()).getToAddress(addr);
+            new Vector4f(fogColor).getToAddress(addr);
             addr += 16;
-            MemoryUtil.memPutLong(addr, this.sceneAddress + this.sceneSize);//regionIndicies -> our own list
+            MemoryUtil.memPutLong(addr, this.sceneAddress + this.regionListOffset);//regionIndicies -> our own list
             addr += 8;
             MemoryUtil.memPutLong(addr, refs.regionData());
             addr += 8;
@@ -143,7 +343,7 @@ final class ShadowPass {
             addr += 8;
             MemoryUtil.memPutLong(addr, this.commandAddress);//terrainCommandBuffer -> shadow command list
             addr += 8;
-            MemoryUtil.memPutLong(addr, this.commandAddress);//translucencyCommandBuffer -> shadow command list
+            MemoryUtil.memPutLong(addr, this.sceneAddress + this.cullOffset);//160: shadow scene only -> shadow cull block
             addr += 8;
             MemoryUtil.memPutLong(addr, refs.sortingRegionList());
             addr += 8;
@@ -162,14 +362,85 @@ final class ShadowPass {
             MemoryUtil.memPutByte(addr, (byte) refs.lastFrameId());
         }
 
+        writeCullBlock(shadowViewport, crm, px, py, pz, flags, slack, capBlocks);
+
         nglNamedBufferSubData(this.commandBuffer, 0, count * 8L, this.commandScratch);
-        nglNamedBufferSubData(this.sceneBuffer, 0, this.sceneSize + count * 2L, this.sceneScratch);
+        nglNamedBufferSubData(this.sceneBuffer, 0, this.regionListOffset + count * 2L, this.sceneScratch);
+        storeKey(rm, shadowViewport, crm, px, py, pz, refs, cfgFlags, slack, cap, fogColor, count);
         return count;
+    }
+
+    private void writeCullBlock(Viewport vp, ChunkRenderMatrices crm, double px, double py, double pz, int flags, float slack, float capBlocks) {
+        long cb = this.sceneScratch + this.cullOffset;
+        MemoryUtil.memSet(cb, 0, CULL_BLOCK_SIZE);
+
+        //The Iris planes/box are relative to the viewport's camera; our section boxes are relative to the renderLayer
+        // camera (px,py,pz). Iris passes the same position to both, but stay exact if they ever differ:
+        // p_viewport = p_ours + d.
+        var t = vp.getTransform();
+        double dx = px - t.x, dy = py - t.y, dz = pz - t.z;
+
+        float boxHalf = Float.POSITIVE_INFINITY;
+        int planeCount = 0;
+        if ((flags & FLAG_IRIS_CULL) != 0) {
+            IrisShadowCullData cd = this.cullData;
+            if (Float.isFinite(cd.boxHalf)) {
+                //Box is centred on the viewport camera; widen conservatively by the offset
+                boxHalf = cd.boxHalf + (float) Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+            }
+            planeCount = cd.planeCount;
+            for (int i = 0; i < planeCount; i++) {
+                float a = cd.planes[i * 4], b = cd.planes[i * 4 + 1], c = cd.planes[i * 4 + 2], w = cd.planes[i * 4 + 3];
+                long pa = cb + 32 + i * 16L;
+                MemoryUtil.memPutFloat(pa, a);
+                MemoryUtil.memPutFloat(pa + 4, b);
+                MemoryUtil.memPutFloat(pa + 8, c);
+                MemoryUtil.memPutFloat(pa + 12, (float) (w + a * dx + b * dy + c * dz));
+            }
+        }
+
+        //Light direction (terrain -> light, world axes): the shadow camera's +Z axis, i.e. exactly the direction the
+        // shadow map is rendered along (Iris ShadowMatrices: the ortho camera sits at the light looking down -Z).
+        // Fallback: Iris's own shadowLightVectorFromOrigin (CelestialUniforms.getShadowLightPositionInWorldSpace).
+        Vector3f l = crm.modelView().positiveZ(this.lightDir);
+        float len = l.length();
+        if (!(len > 1e-6f) || !Float.isFinite(len)) {
+            if (this.cullData.hasLightVector) {
+                l.set(this.cullData.lightX, this.cullData.lightY, this.cullData.lightZ);
+            } else {
+                l.set(0, 1, 0);
+            }
+            len = l.length();
+            if (!(len > 1e-6f)) { l.set(0, 1, 0); len = 1; }
+        }
+        l.div(len);
+
+        MemoryUtil.memPutFloat(cb, boxHalf);
+        MemoryUtil.memPutInt(cb + 4, planeCount);
+        MemoryUtil.memPutInt(cb + 8, flags);
+        MemoryUtil.memPutFloat(cb + 12, slack);
+        MemoryUtil.memPutFloat(cb + 16, l.x);
+        MemoryUtil.memPutFloat(cb + 20, l.y);
+        MemoryUtil.memPutFloat(cb + 24, l.z);
+        MemoryUtil.memPutFloat(cb + 28, capBlocks);
+    }
+
+    /** F3 lines (integrator: call from RenderPipeline.addDebugInfo when Iris mode is active). */
+    void addDebugInfo(List<String> info) {
+        info.add("LJ shadow cull: " + IrisShadowCullData.kindName(this.statKind)
+                + ((this.statFlags & FLAG_XY_CLIP) != 0 ? " +xy" : "")
+                + ((this.statFlags & FLAG_DISTANCE_CAP) != 0 ? " +cap" : "")
+                + ((this.statFlags & FLAG_LIGHT_FACE_CULL) != 0 ? " +face" : ""));
+        info.add("LJ shadow regions: " + this.statRegionsDrawn + "/" + this.statRegionsTested
+                + " (frustum -" + this.statCulledFrustum + ", cap -" + this.statCulledCap + ", xy -" + this.statCulledXY
+                + ") builds " + this.statBuilds + " reuse " + this.statCacheHits);
     }
 
     void delete() {
         if (this.deleted) return;
         this.deleted = true;
+        this.cacheValid = false;
+        this.keyViewport = null;
         glMakeNamedBufferNonResidentNV(this.sceneBuffer);
         glMakeNamedBufferNonResidentNV(this.commandBuffer);
         glDeleteBuffers(this.sceneBuffer);

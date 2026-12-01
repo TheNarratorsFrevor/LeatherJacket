@@ -37,6 +37,10 @@ public class RegionManager {
 
     private final Consumer<Integer> regionUploadCallback;
 
+    //Bumped on every structural change (section allocate/remove, region create/remove) that can change the CPU region
+    // command list (regionExists / regionCommandCount). Used by ShadowPass to reuse its per-frame command list.
+    private int mutationCount;
+
     public RegionManager(RenderDevice device, int maxRegions, int maxSections, UploadingBufferStream uploadStream, Consumer<Integer> regionUploaded) {
         this.regionMap.defaultReturnValue(-1);
         this.device = device;
@@ -159,6 +163,7 @@ public class RegionManager {
             throw new IllegalStateException("Section already freed");
         }
 
+        this.mutationCount++;
         region.count--;
         region.freeIndices.set(sectionId);
         region.id2pos[sectionId] = -1;
@@ -204,6 +209,7 @@ public class RegionManager {
         if (SAFETY_CHECKS && sectionId == -1) {
             throw new IllegalStateException("No free indices, this should not be possible");
         }
+        this.mutationCount++;
         region.freeIndices.clear(sectionId);
         region.id2pos[sectionId] = sectionKey;
         region.count++;
@@ -219,6 +225,16 @@ public class RegionManager {
         region.isDirty = true;
         this.dirtyRegions.add(region);
     }
+
+    /** Monotonic (wrapping) counter of structural region/section changes, see {@link #mutationCount}. */
+    public int mutationCount() {
+        return this.mutationCount;
+    }
+
+    /** Region origin in blocks (x = rx*128, y = ry*64, z = rz*128); size 128x64x128. Region must exist. */
+    public int regionBlockX(int regionId) { return this.regions[regionId].rx << 7; }
+    public int regionBlockY(int regionId) { return this.regions[regionId].ry << 6; }
+    public int regionBlockZ(int regionId) { return this.regions[regionId].rz << 7; }
 
     public int regionCount() {
         return this.regionMap.size();
