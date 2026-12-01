@@ -369,7 +369,11 @@ public class RenderPipeline {
             } else {
                 terrainRasterizer.raster(prevRegionCount, terrainCommandBuffer.getDeviceAddress());
             }
-            glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+            //Probably redundant (plan2 §2.2): the next consumer is the region raster's fixed-function depth test, which GL
+            // already orders after the primary draw. Kept by default; -Dnvidium.ab.skipBarrier (profiler only) drops it
+            if (!(NvProfiler.ENABLED && NvProfiler.abSkipBarrier)) {
+                glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+            }
         }
         if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_PRIMARY);
 
@@ -393,13 +397,15 @@ public class RenderPipeline {
         glColorMask(true, true, true, true);
 
         //glMemoryBarrier(GL_SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        //One barrier for both consumers: the SSBO writes of the section raster feed the temporal pass (command buffer
+        // read as indirect commands) and the visibility tracking below
+        final boolean temporal = Nvidium.config.enable_temporal_coherence;
+        glMemoryBarrier(temporal ? (GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT) : GL_SHADER_STORAGE_BARRIER_BIT);
 
         prevRegionCount = visibleRegions;
 
         //Do temporal rasterization
-        if (Nvidium.config.enable_temporal_coherence) {
-            glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+        if (temporal) {
             if (abSkipMain) {
                 //profiler A/B: no terrain draw
             } else if (iris) {

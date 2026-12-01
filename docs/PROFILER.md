@@ -36,7 +36,7 @@ culled on the CPU are not included, see the `LJ shadow regions` F3 line for thos
 
 ## A/B toggles (profiling only)
 System properties `-Dnvidium.ab.skipShadowTerrain=true`, `-Dnvidium.ab.skipMainTerrain=true`,
-`-Dnvidium.ab.skipTranslucent=true`. They can be changed live, without a restart, in
+`-Dnvidium.ab.skipTranslucent=true`, `-Dnvidium.ab.skipBarrier=true`. They can be changed live, without a restart, in
 `config/leatherjacket-profile.properties` (checked every 120 frames; deleting the file falls back to the
 system properties):
 
@@ -44,9 +44,16 @@ system properties):
 skipShadowTerrain=true
 skipMainTerrain=false
 skipTranslucent=false
+skipBarrier=false
 ```
 
 The windows are reset whenever a toggle changes. The skips change the picture on purpose: they give the
 upper bound of what each terrain pass costs.
+
+`skipBarrier` is different: it does not change the picture (if it does, report it). It drops the
+`glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT)` after the main primary terrain draw, which is believed redundant
+(the region occlusion raster that follows only uses fixed-function depth testing, which GL already orders).
+Compare `prim`, `occR` and `frame` with it on and off; if `occR`/`frame` drop by a measurable amount and nothing
+flickers (missing terrain behind fresh geometry would be the symptom), the barrier can be removed for good.
 
 `-Dnvidium.profile.legacyReadback=true` reads queries with glGetQueryObject instead of a query buffer.
