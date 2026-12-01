@@ -12,6 +12,7 @@ import me.cortex.nvidium.managers.RegionVisibilityTracker;
 import me.cortex.nvidium.managers.SectionManager;
 import me.cortex.nvidium.renderers.*;
 import me.cortex.nvidium.util.DownloadTaskStream;
+import me.cortex.nvidium.util.NvProfiler;
 import me.cortex.nvidium.util.TickableManager;
 import me.cortex.nvidium.util.UploadingBufferStream;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
@@ -118,11 +119,21 @@ public class RenderPipeline {
 
     private int prevRegionCount;
     private int frameId;
+    private int glErrorHeartbeat;
 
     //ISSUE TODO: regions that where in frustum but are now out of frustum must have the visibility data cleared
     // this is due to funny issue of pain where the section was "visible" last frame cause it didnt get ticked
     public void renderFrame(Viewport frustum, ChunkRenderMatrices crm, double px, double py, double pz) {//NOTE: can use any of the command list rendering commands to basicly draw X indirects using the same shader, thus allowing for terrain to be rendered very efficently
-        renderFrame0(frustum, crm, px, py, pz, null, null);
+        if (!NvProfiler.ENABLED) {
+            renderFrame0(frustum, crm, px, py, pz, null, null);
+            return;
+        }
+        NvProfiler.mark(NvProfiler.MAIN_ENTER);
+        try {
+            renderFrame0(frustum, crm, px, py, pz, null, null);
+        } finally {
+            NvProfiler.mark(NvProfiler.MAIN_EXIT);
+        }
     }
 
     /**
@@ -131,6 +142,19 @@ public class RenderPipeline {
      * (transient / blacklisted) the terrain draws are skipped while uploads and visibility still run.
      */
     public void renderFrameIris(Viewport frustum, ChunkRenderMatrices crm, TerrainRenderPass pass, double px, double py, double pz) {
+        if (!NvProfiler.ENABLED) {
+            renderFrameIris0(frustum, crm, pass, px, py, pz);
+            return;
+        }
+        NvProfiler.mark(NvProfiler.MAIN_ENTER);
+        try {
+            renderFrameIris0(frustum, crm, pass, px, py, pz);
+        } finally {
+            NvProfiler.mark(NvProfiler.MAIN_EXIT);
+        }
+    }
+
+    private void renderFrameIris0(Viewport frustum, ChunkRenderMatrices crm, TerrainRenderPass pass, double px, double py, double pz) {
         IrisGlState.drainErrors();
         IrisTerrainProgram opaque = IrisTerrainRasterizer.resolve(IrisTerrainRasterizer.Kind.OPAQUE);
         if (opaque == null && IrisTerrainRasterizer.isCurrentBlacklisted()) {
@@ -155,8 +179,12 @@ public class RenderPipeline {
         Vector3i blockPos = new Vector3i(((int)Math.floor(px)), ((int)Math.floor(py)), ((int)Math.floor(pz)));
         Vector3i chunkPos = new Vector3i(blockPos.x>>4,blockPos.y>>4,blockPos.z>>4);
         //  /tp @p 0.0 -1.62 0.0 0 0
-        //Clear the first gl error, not our fault
-        glGetError();
+        //Clear the first gl error, not our fault. Vanilla mode needs it (the pre-draw check below throws); in Iris mode
+        // renderFrameIris already drained the error queue just before, so this is only kept as a heartbeat unless
+        // debug_gl_errors is on (each glGetError is a driver sync point with NVIDIA threaded optimization)
+        if (!iris || Nvidium.config.debug_gl_errors || (++glErrorHeartbeat & 255) == 0) {
+            glGetError();
+        }
         int err;
 
         int visibleRegions = 0;
@@ -216,6 +244,11 @@ public class RenderPipeline {
             if (Nvidium.config.statistics_level != StatisticsLoggingLevel.NONE) {
                 stats.frustumCount = regions.size();
             }
+        }
+        if (NvProfiler.ENABLED) {
+            NvProfiler.mark(NvProfiler.MAIN_LOOP);
+            NvProfiler.counter(NvProfiler.C_MAIN_REGIONS, visibleRegions);
+            NvProfiler.counter(NvProfiler.C_REGIONS_TOTAL, rm.regionCount());
         }
 
         {
@@ -284,6 +317,7 @@ public class RenderPipeline {
         uploadStream.commit();
 
         TickableManager.TickAll();
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_COMMITTED);
 
         if (iris) {
             IrisGlState.checkErrorsLogOnce("renderFrame/pre-draw");
@@ -305,6 +339,7 @@ public class RenderPipeline {
             }
             irisState = IrisGlState.capture();
         }
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_BEGAN);//after capture: no GL query before it
         try {
 
         glEnableClientState(GL_UNIFORM_BUFFER_UNIFIED_NV);
@@ -313,10 +348,14 @@ public class RenderPipeline {
         glEnableClientState(GL_DRAW_INDIRECT_UNIFIED_NV);
         //Bind the uniform, it doesnt get wiped between shader changes
         glBufferAddressRangeNV(GL_UNIFORM_BUFFER_ADDRESS_NV, 0, sceneUniform.getDeviceAddress(), SCENE_SIZE);
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_DRAW_BEGIN);
+        final boolean abSkipMain = NvProfiler.ENABLED && NvProfiler.abSkipMainTerrain;
 
         if (prevRegionCount != 0) {
             glEnable(GL_DEPTH_TEST);
-            if (iris) {
+            if (abSkipMain) {
+                //profiler A/B: no terrain draw, occlusion below still runs
+            } else if (iris) {
                 if (irisBegan) {
                     irisRasterizer().raster(irisOpaque, IrisTerrainProgram.MODE_PRIMARY, prevRegionCount, terrainCommandBuffer.getDeviceAddress());
                 }
@@ -325,6 +364,7 @@ public class RenderPipeline {
             }
             glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
         }
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_PRIMARY);
 
         //NOTE: For GL_REPRESENTATIVE_FRAGMENT_TEST_NV to work, depth testing must be disabled, or depthMask = false
         glEnable(GL_DEPTH_TEST);
@@ -333,12 +373,14 @@ public class RenderPipeline {
         glColorMask(false, false, false, false);
         glEnable(GL_REPRESENTATIVE_FRAGMENT_TEST_NV);
         regionRasterizer.raster(visibleRegions);
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_OCC_REGION);
 
         //glMemoryBarrier(GL_SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         //glColorMask(true, true, true, true);
         sectionRasterizer.raster(visibleRegions);
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_OCC_SECTION);
         glDisable(GL_REPRESENTATIVE_FRAGMENT_TEST_NV);
         glDepthMask(true);
         glColorMask(true, true, true, true);
@@ -351,7 +393,9 @@ public class RenderPipeline {
         //Do temporal rasterization
         if (Nvidium.config.enable_temporal_coherence) {
             glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
-            if (iris) {
+            if (abSkipMain) {
+                //profiler A/B: no terrain draw
+            } else if (iris) {
                 if (irisBegan) {
                     //The occlusion passes bound Nvidium's own programs, rebind the Iris program (uniform state persists per program)
                     irisOpaque.rebind();
@@ -361,6 +405,7 @@ public class RenderPipeline {
                 temporalRasterizer.raster(visibleRegions, terrainCommandBuffer.getDeviceAddress());
             }
         }
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_TEMPORAL);
 
         //Download statistics
         if (Nvidium.config.statistics_level.ordinal() > StatisticsLoggingLevel.FRUSTUM.ordinal()){
@@ -382,7 +427,7 @@ public class RenderPipeline {
             glDepthMask(true);
             glColorMask(true, true, true, true);
         }
-
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_VIS);
 
 
         if (regionSortSize != 0) {
@@ -390,6 +435,7 @@ public class RenderPipeline {
             regionSectionSorter.dispatch(regionSortSize);
             glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         }
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.MAIN_DRAW_END);
 
         glDisableClientState(GL_UNIFORM_BUFFER_UNIFIED_NV);
         glDisableClientState(GL_VERTEX_ATTRIB_ARRAY_UNIFIED_NV);
@@ -452,6 +498,19 @@ public class RenderPipeline {
     //Translucency is rendered in a very cursed and incorrect way
     // it hijacks the unassigned indirect command dispatch and uses that to dispatch the translucent chunks as well
     public void renderTranslucent() {
+        if (!NvProfiler.ENABLED) {
+            renderTranslucent0();
+            return;
+        }
+        NvProfiler.mark(NvProfiler.TR_ENTER);
+        try {
+            renderTranslucent0();
+        } finally {
+            NvProfiler.mark(NvProfiler.TR_EXIT);
+        }
+    }
+
+    private void renderTranslucent0() {
         glEnableClientState(GL_UNIFORM_BUFFER_UNIFIED_NV);
         glEnableClientState(GL_VERTEX_ATTRIB_ARRAY_UNIFIED_NV);
         glEnableClientState(GL_ELEMENT_ARRAY_UNIFIED_NV);
@@ -464,7 +523,11 @@ public class RenderPipeline {
             glEnable(GL_DEPTH_TEST);
             RenderSystem.enableBlend();
             RenderSystem.blendFuncSeparate(GlStateManager.SrcFactor.SRC_ALPHA, GlStateManager.DstFactor.ONE_MINUS_SRC_ALPHA, GlStateManager.SrcFactor.ONE, GlStateManager.DstFactor.ONE_MINUS_SRC_ALPHA);
-            translucencyTerrainRasterizer.raster(prevRegionCount, translucencyCommandBuffer.getDeviceAddress());
+            if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.TR_DRAW_BEGIN);
+            if (!(NvProfiler.ENABLED && NvProfiler.abSkipTranslucent)) {
+                translucencyTerrainRasterizer.raster(prevRegionCount, translucencyCommandBuffer.getDeviceAddress());
+            }
+            if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.TR_DRAW_END);
             RenderSystem.disableBlend();
             RenderSystem.defaultBlendFunc();
             glDisable(GL_DEPTH_TEST);
@@ -481,12 +544,28 @@ public class RenderPipeline {
      * pass.startDrawing() and the Iris blend override inside begin(); Nvidium's own blendFunc is NOT used.
      */
     public void renderTranslucentIris(ChunkRenderMatrices crm, TerrainRenderPass pass) {
+        if (!NvProfiler.ENABLED) {
+            renderTranslucentIris0(crm, pass);
+            return;
+        }
+        NvProfiler.mark(NvProfiler.TR_ENTER);
+        try {
+            renderTranslucentIris0(crm, pass);
+        } finally {
+            NvProfiler.mark(NvProfiler.TR_EXIT);
+        }
+    }
+
+    private void renderTranslucentIris0(ChunkRenderMatrices crm, TerrainRenderPass pass) {
         IrisGlState.drainErrors();
         if (prevRegionCount == 0) return;
+        //profiler A/B: behave exactly like the existing "no program" path (no begin/end at all)
+        if (NvProfiler.ENABLED && NvProfiler.abSkipTranslucent) return;
         IrisTerrainProgram program = IrisTerrainRasterizer.resolve(IrisTerrainRasterizer.Kind.TRANSLUCENT);
         if (program == null) return;
         if (!IrisTerrainRasterizer.begin(program, crm, pass)) return;
         IrisGlState state = IrisGlState.capture();
+        if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.TR_BEGAN);
         try {
             glEnableClientState(GL_UNIFORM_BUFFER_UNIFIED_NV);
             glEnableClientState(GL_VERTEX_ATTRIB_ARRAY_UNIFIED_NV);
@@ -495,7 +574,9 @@ public class RenderPipeline {
             //Need to rebind the uniform since it might have been wiped (or replaced by the shadow scene)
             glBufferAddressRangeNV(GL_UNIFORM_BUFFER_ADDRESS_NV, 0, sceneUniform.getDeviceAddress(), SCENE_SIZE);
             glEnable(GL_DEPTH_TEST);
+            if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.TR_DRAW_BEGIN);
             irisRasterizer().raster(program, IrisTerrainProgram.MODE_PRIMARY, prevRegionCount, translucencyCommandBuffer.getDeviceAddress());
+            if (NvProfiler.ENABLED) NvProfiler.mark(NvProfiler.TR_DRAW_END);
         } finally {
             IrisGlState.disableNvClientStates();
             state.restore();
@@ -509,6 +590,19 @@ public class RenderPipeline {
      * shadow renderLayer calls. Uses a private scene UBO + command list (ShadowPass); never touches main-camera state.
      */
     public void renderShadowIris(Viewport shadowViewport, ChunkRenderMatrices crm, TerrainRenderPass pass, boolean translucent, double px, double py, double pz) {
+        if (!NvProfiler.ENABLED) {
+            renderShadowIris0(shadowViewport, crm, pass, translucent, px, py, pz);
+            return;
+        }
+        NvProfiler.shadowMark(NvProfiler.SH_OP_ENTER, translucent);
+        try {
+            renderShadowIris0(shadowViewport, crm, pass, translucent, px, py, pz);
+        } finally {
+            NvProfiler.shadowMark(NvProfiler.SH_OP_EXIT, translucent);
+        }
+    }
+
+    private void renderShadowIris0(Viewport shadowViewport, ChunkRenderMatrices crm, TerrainRenderPass pass, boolean translucent, double px, double py, double pz) {
         IrisGlState.drainErrors();
         if (shadowViewport == null) return;
         var rm = sectionManager.getRegionManager();
@@ -524,6 +618,7 @@ public class RenderPipeline {
         // later this frame (it is idempotent); no frame/tick/sort/visibility state is touched.
         sectionManager.commitChanges();
         uploadStream.commit();
+        if (NvProfiler.ENABLED) NvProfiler.shadowMark(NvProfiler.SH_OP_COMMITTED, translucent);
 
         if (shadowPass == null) {
             shadowPass = new ShadowPass(SCENE_SIZE, rm.maxRegions());
@@ -537,17 +632,26 @@ public class RenderPipeline {
                 sectionManager.terrainAreana.buffer.getDeviceAddress(),
                 statisticsBuffer == null ? 0 : statisticsBuffer.getDeviceAddress(),
                 frameId - 1));
+        if (NvProfiler.ENABLED) {
+            NvProfiler.shadowMark(NvProfiler.SH_OP_PREPARED, translucent);
+            NvProfiler.counter(translucent ? NvProfiler.C_SH_TR_CMDS : NvProfiler.C_SH_OP_CMDS, commandCount);
+            //profiler A/B: behave exactly like the existing "nothing to draw" path (no begin/end at all)
+            if (NvProfiler.abSkipShadowTerrain) return;
+        }
         if (commandCount == 0) return;
 
         if (!IrisTerrainRasterizer.begin(program, crm, pass)) return;
         IrisGlState state = IrisGlState.capture();
+        if (NvProfiler.ENABLED) NvProfiler.shadowMark(NvProfiler.SH_OP_BEGAN, translucent);
         try {
             glEnableClientState(GL_UNIFORM_BUFFER_UNIFIED_NV);
             glEnableClientState(GL_VERTEX_ATTRIB_ARRAY_UNIFIED_NV);
             glEnableClientState(GL_ELEMENT_ARRAY_UNIFIED_NV);
             glEnableClientState(GL_DRAW_INDIRECT_UNIFIED_NV);
             glBufferAddressRangeNV(GL_UNIFORM_BUFFER_ADDRESS_NV, 0, shadowPass.sceneAddress(), SCENE_SIZE);
+            if (NvProfiler.ENABLED) NvProfiler.shadowMark(NvProfiler.SH_OP_DRAW_BEGIN, translucent);
             irisRasterizer().raster(program, IrisTerrainProgram.MODE_SHADOW, commandCount, shadowPass.commandAddress());
+            if (NvProfiler.ENABLED) NvProfiler.shadowMark(NvProfiler.SH_OP_DRAW_END, translucent);
         } finally {
             IrisGlState.disableNvClientStates();
             state.restore();
@@ -604,6 +708,9 @@ public class RenderPipeline {
                 builder.append("Quads: ").append(stats.quadCount).append("\n");
             }
             info.addAll(List.of(builder.toString().split("\n")));
+        }
+        if (NvProfiler.ENABLED) {
+            NvProfiler.addDebugInfo(info);
         }
     }
 
