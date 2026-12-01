@@ -151,7 +151,8 @@ fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLig
 
 ### Frame cache (§3.2)
 The translucent shadow call reuses the command list/scene/cull block built by the opaque call: `prepare` skips the region
-loop and both uploads when every input is unchanged (last main frameId, viewport identity, `RegionManager.mutationCount()`,
+loop and both uploads when every input is unchanged. The opaque call always rebuilds (`ShadowPass.beginShadowFrame()`), so
+the cache can never carry a build (profiler counter slot, occlusion bit4) across shadow frames. Key (last main frameId, viewport identity, `RegionManager.mutationCount()`,
 camera position, projection/model-view, scene refs, config, fog state). `RegionManager.mutationCount` is bumped on every
 section allocate/remove.
 

@@ -47,8 +47,8 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  *          shadow-mode task path uses)
  * </pre>
  *
- * The command list + scene are built once per shadow frame and reused for the translucent shadow call (§3.2 frame
- * cache, keyed on every input). No compile-time Iris references (IrisShadowCullData uses name-based reflection).
+ * The command list + scene are built once per shadow frame (the opaque call always rebuilds, see
+ * {@link #beginShadowFrame}) and reused for the translucent shadow call (§3.2 frame cache, keyed on every input). No compile-time Iris references (IrisShadowCullData uses name-based reflection).
  */
 final class ShadowPass {
     // ---- shadow cull block contract (see class javadoc) ----
@@ -484,6 +484,16 @@ final class ShadowPass {
         MemoryUtil.memPutFloat(cb + 20, l.y);
         MemoryUtil.memPutFloat(cb + 24, l.z);
         MemoryUtil.memPutFloat(cb + 28, capBlocks);
+    }
+
+    /**
+     * Called at the start of every opaque shadow call: the opaque call always rebuilds, only the translucent call of the
+     * same shadow frame may reuse its result (§3.2). Without this, a frame in which the main pass did not advance its
+     * frameId (no visible main region) could reuse last frame's build for the opaque call too; harmless for the image,
+     * but it would re-fill the profiler counter slot that was already fenced, and skip the per-frame bit4 reset.
+     */
+    void beginShadowFrame() {
+        this.cacheValid = false;
     }
 
     // ---- shadow occlusion support (ShadowOcclusion) ----

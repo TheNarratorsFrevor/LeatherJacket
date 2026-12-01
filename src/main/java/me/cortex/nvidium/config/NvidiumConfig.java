@@ -34,8 +34,8 @@ public class NvidiumConfig {
     //Safe (no visual change):
     /** Per-section Iris shadow frustum cull (same test Sodium+Iris uses). Runtime flag in the shadow cull block. */
     public boolean shadow_section_cull = true;
-    /** Solid quads via the Iris SOLID program (no injected alpha discard), gbuffer and shadow. Needs a program
-     *  rebuild (done on apply). Auto-skipped per pack when the patched solid FS has discard/gl_FragDepth. */
+    /** Solid quads via the Iris SOLID program (no injected alpha discard), gbuffer and shadow. Live: latched per pass,
+     *  the partner program is built lazily on first use. Auto-skipped per pack when the patched solid FS has discard/gl_FragDepth. */
     public boolean iris_split_solid = true;
     /** Per-pass glGetError drains in Iris mode. Off: only a heartbeat check every ~256 frames. */
     public boolean debug_gl_errors = false;

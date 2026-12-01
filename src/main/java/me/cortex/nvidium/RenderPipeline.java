@@ -629,6 +629,9 @@ public class RenderPipeline {
         if (shadowPass == null) {
             shadowPass = new ShadowPass(SCENE_SIZE, rm.maxRegions());
         }
+        if (!translucent) {
+            shadowPass.beginShadowFrame();//the frame cache only serves the translucent call of the same shadow frame
+        }
         int commandCount = shadowPass.prepare(rm, shadowViewport, crm, px, py, pz, new ShadowPass.MainSceneRefs(
                 rm.getRegionBufferAddress(),
                 rm.getSectionBufferAddress(),
