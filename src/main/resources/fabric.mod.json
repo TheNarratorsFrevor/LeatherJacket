@@ -17,7 +17,8 @@
   "provides": ["nvidium"],
   "entrypoints": {},
   "mixins": [
-    "leatherjacket.mixins.json"
+    "leatherjacket.mixins.json",
+    "leatherjacket-profile.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=0.14",

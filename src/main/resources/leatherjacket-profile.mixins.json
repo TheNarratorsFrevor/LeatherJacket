@@ -1,0 +1,14 @@
+{
+  "required": false,
+  "package": "me.cortex.nvidium.mixin.profile",
+  "plugin": "me.cortex.nvidium.util.ProfilerMixinPlugin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "MixinGameRendererProfile",
+    "MixinRenderSystemProfile",
+    "MixinWorldRendererProfile"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

@@ -28,6 +28,9 @@ public class NvidiumConfig {
 
     public StatisticsLoggingLevel statistics_level = StatisticsLoggingLevel.NONE;
 
+    //Perf contract (owner: D). Per-pass glGetError drains only when on; otherwise a heartbeat every 256 frames.
+    public boolean debug_gl_errors = false;
+
 
     private static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
