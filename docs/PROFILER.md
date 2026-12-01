@@ -31,7 +31,8 @@ CPU ms: `busy` (frame without swap), `swap`, and per pass `cm` commit, `pp` prep
 `dr` draw + end; `main` has `loop` (region loop), `up` (uploads/commit/tick).
 
 `cnt`: mean visible main regions, resident regions, shadow region commands, shadow sections drawn/culled
-(only once the shadow cull counter is wired).
+(opaque shadow pass, per section, from a GPU counter read back about 8 frames late without stalling; regions
+culled on the CPU are not included, see the `LJ shadow regions` F3 line for those).
 
 ## A/B toggles (profiling only)
 System properties `-Dnvidium.ab.skipShadowTerrain=true`, `-Dnvidium.ab.skipMainTerrain=true`,

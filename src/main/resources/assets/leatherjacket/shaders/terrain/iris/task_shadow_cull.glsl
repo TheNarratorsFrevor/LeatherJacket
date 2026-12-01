@@ -7,8 +7,10 @@
 //      [0] h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
 //      [1] h1 = { vec3 lightDir (unit, world axes, terrain -> light); float distanceCapBlocks (+inf = none) }
 //      [2..14] planes[13] (a, b, c, w): inside iff dot(abc, p) + w >= 0, p relative to the camera
-//      flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (wave 2, not read here),
-//             bit3 distance cap, bit4 shadow occlusion valid (wave 2, not read here)
+//      flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (nvd_shadowLightFaceDropMask, opaque
+//             task only), bit3 distance cap, bit4 shadow occlusion valid (wave 2, not read here),
+//             bit5 profiler section counters (extension; set only with -Dnvidium.profile: statistics_buffer at
+//             scene offset 184 then points at ShadowPass's u32 {drawn, culled} slot; shadow mode never uses it otherwise)
 //    All tests use the FULL 16^3 section box (+NVD_SHADOW_CULL_MARGIN blocks), never the tight geometry box, so
 //    waving / displacement in the pack's shadow vertex shader stays covered.
 //    - Iris frustum (bit0): exactly Iris's Sodium-side test (MixinAdvancedShadowCullingFrustum.testAab):
@@ -27,6 +29,7 @@
 #define NVD_SC_FLAG_LIGHTFACE 4u
 #define NVD_SC_FLAG_DISTCAP   8u
 #define NVD_SC_FLAG_OCCLUSION 16u
+#define NVD_SC_FLAG_PROFILE   32u
 #define NVD_SC_MAX_PLANES     13u
 #define NVD_SHADOW_CULL_MARGIN 0.5
 // Boxes at or above this half size count as "no box" (robust against +inf handling)
@@ -133,6 +136,41 @@ bool nvd_sectionOutsideClipLegacy(ivec4 header, ivec3 relChunk) {
     return false;
 }
 #endif
+
+// ---- opt-in light-face cull (perf plan §4.2) ----
+// Axis facings (Sodium ModelQuadFacing order: +X, +Y, +Z, -X, -Y, -Z, unassigned) whose normal points towards the
+// light are dropped from the shadow pass; the shadow map then stores the far (away-from-light) side of solid
+// geometry. The unassigned facing (foliage, cross quads, non axis-aligned) is always kept.
+// Returns a mask of facings to drop (bit i = facing i), 0 when the flag is off.
+#define NVD_SC_LIGHTFACE_EPS 1.0e-3
+uint nvd_shadowLightFaceDropMask() {
+    vec4 h0 = nvd_tscene.shadowCull[0];
+    if ((floatBitsToUint(h0.z) & NVD_SC_FLAG_LIGHTFACE) == 0u) {
+        return 0u;
+    }
+    vec3 l = nvd_tscene.shadowCull[1].xyz;
+    uint m = 0u;
+    m |= l.x >  NVD_SC_LIGHTFACE_EPS ? 1u  : 0u;
+    m |= l.y >  NVD_SC_LIGHTFACE_EPS ? 2u  : 0u;
+    m |= l.z >  NVD_SC_LIGHTFACE_EPS ? 4u  : 0u;
+    m |= l.x < -NVD_SC_LIGHTFACE_EPS ? 8u  : 0u;
+    m |= l.y < -NVD_SC_LIGHTFACE_EPS ? 16u : 0u;
+    m |= l.z < -NVD_SC_LIGHTFACE_EPS ? 32u : 0u;
+    return m;
+}
+
+// ---- profiler-only shadow section counters (cull block flag bit5) ----
+bool nvd_shadowProfileEnabled() {
+    return (floatBitsToUint(nvd_tscene.shadowCull[0].z) & NVD_SC_FLAG_PROFILE) != 0u;
+}
+
+void nvd_shadowProfileCount(bool culled) {
+    if (culled) {
+        atomicAdd(nvd_tscene.statistics_buffer+1, 1);
+    } else {
+        atomicAdd(nvd_tscene.statistics_buffer, 1);
+    }
+}
 
 // Hook called by both task shaders in shadow mode only (nvd_tscene.shadowCull is only valid in the shadow scene).
 bool nvd_sectionOutsideClip(ivec4 header, ivec3 relChunk) {

@@ -7,7 +7,9 @@ import me.cortex.nvidium.config.StatisticsLoggingLevel;
 import me.cortex.nvidium.config.TranslucencySortingLevel;
 import me.cortex.nvidium.gl.RenderDevice;
 import me.cortex.nvidium.gl.buffers.IDeviceMappedBuffer;
+import me.cortex.nvidium.iris.IrisMode;
 import me.cortex.nvidium.iris.IrisTerrainProgram;
+import me.cortex.nvidium.iris.IrisTerrainPrograms;
 import me.cortex.nvidium.managers.RegionVisibilityTracker;
 import me.cortex.nvidium.managers.SectionManager;
 import me.cortex.nvidium.renderers.*;
@@ -119,7 +121,6 @@ public class RenderPipeline {
 
     private int prevRegionCount;
     private int frameId;
-    private int glErrorHeartbeat;
 
     //ISSUE TODO: regions that where in frustum but are now out of frustum must have the visibility data cleared
     // this is due to funny issue of pain where the section was "visible" last frame cause it didnt get ticked
@@ -180,9 +181,10 @@ public class RenderPipeline {
         Vector3i chunkPos = new Vector3i(blockPos.x>>4,blockPos.y>>4,blockPos.z>>4);
         //  /tp @p 0.0 -1.62 0.0 0 0
         //Clear the first gl error, not our fault. Vanilla mode needs it (the pre-draw check below throws); in Iris mode
-        // renderFrameIris already drained the error queue just before, so this is only kept as a heartbeat unless
-        // debug_gl_errors is on (each glGetError is a driver sync point with NVIDIA threaded optimization)
-        if (!iris || Nvidium.config.debug_gl_errors || (++glErrorHeartbeat & 255) == 0) {
+        // renderFrameIris already drained the error queue just before (when this pass is checked), so this only runs
+        // when IrisGlState decided this pass is checked (debug_gl_errors on, or the periodic heartbeat window); each
+        // glGetError is a driver sync point with NVIDIA threaded optimization
+        if (!iris || IrisGlState.checksActive()) {
             glGetError();
         }
         int err;
@@ -598,6 +600,9 @@ public class RenderPipeline {
         try {
             renderShadowIris0(shadowViewport, crm, pass, translucent, px, py, pz);
         } finally {
+            if (!translucent && shadowPass != null) {
+                shadowPass.afterOpaqueShadowDraw();//fences this frame's shadow section counter slot (profile only)
+            }
             NvProfiler.shadowMark(NvProfiler.SH_OP_EXIT, translucent);
         }
     }
@@ -650,7 +655,8 @@ public class RenderPipeline {
             glEnableClientState(GL_DRAW_INDIRECT_UNIFIED_NV);
             glBufferAddressRangeNV(GL_UNIFORM_BUFFER_ADDRESS_NV, 0, shadowPass.sceneAddress(), SCENE_SIZE);
             if (NvProfiler.ENABLED) NvProfiler.shadowMark(NvProfiler.SH_OP_DRAW_BEGIN, translucent);
-            irisRasterizer().raster(program, IrisTerrainProgram.MODE_SHADOW, commandCount, shadowPass.commandAddress());
+            //SHADOW_OPAQUE: shadow-solid + shadow-cutout split draws when active (perf §3.4); SHADOW_TRANSLUCENT: one draw
+            irisRasterizer().rasterShadow(program, commandCount, shadowPass.commandAddress());
             if (NvProfiler.ENABLED) NvProfiler.shadowMark(NvProfiler.SH_OP_DRAW_END, translucent);
         } finally {
             IrisGlState.disableNvClientStates();
@@ -708,6 +714,19 @@ public class RenderPipeline {
                 builder.append("Quads: ").append(stats.quadCount).append("\n");
             }
             info.addAll(List.of(builder.toString().split("\n")));
+        }
+        if (IrisMode.isActive()) {
+            try {
+                if (shadowPass != null) {
+                    shadowPass.addDebugInfo(info);
+                }
+                String split = IrisTerrainPrograms.currentSplitStatus();
+                if (split != null) {
+                    info.add("LJ solid split: " + split);
+                }
+            } catch (RuntimeException | LinkageError e) {
+                IrisGlState.warnOnce("debugInfo", "LeatherJacket: failed to build Iris debug lines: " + e);
+            }
         }
         if (NvProfiler.ENABLED) {
             NvProfiler.addDebugInfo(info);

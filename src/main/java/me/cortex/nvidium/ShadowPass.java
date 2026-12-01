@@ -5,6 +5,7 @@ import me.cortex.nvidium.config.NvidiumConfig;
 import me.cortex.nvidium.iris.IrisShadowCullData;
 import me.cortex.nvidium.managers.RegionManager;
 import me.cortex.nvidium.sodiumCompat.IViewportTest;
+import me.cortex.nvidium.util.NvProfiler;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
 import org.joml.Matrix4f;
@@ -38,7 +39,10 @@ import static org.lwjgl.opengl.NVShaderBufferLoad.*;
  *   +0   vec4 h0 = { float boxHalf (blocks, +inf = none); uint planeCount; uint flags; float xySlack }
  *   +16  vec4 h1 = { vec3 lightDir (world axes, unit, terrain -> light); float distanceCapBlocks (+inf = none) }
  *   +32  vec4 planes[13]  (a,b,c,w; inside iff dot(abc, p) + w >= 0, p camera-relative to the renderLayer camera)
- *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid
+ *   flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull, bit3 distance cap, bit4 shadow occlusion valid,
+ *          bit5 profiler section counters (extension, only with -Dnvidium.profile; scene offset 184 then points at a
+ *          u32 {drawn, culled} slot of {@link ProfileCounters} instead of the main statistics buffer, which no
+ *          shadow-mode task path uses)
  * </pre>
  *
  * The command list + scene are built once per shadow frame and reused for the translucent shadow call (§3.2 frame
@@ -52,6 +56,7 @@ final class ShadowPass {
     static final int FLAG_LIGHT_FACE_CULL = 1 << 2;
     static final int FLAG_DISTANCE_CAP = 1 << 3;
     static final int FLAG_SHADOW_OCCLUSION_VALID = 1 << 4;
+    static final int FLAG_PROFILE_COUNTERS = 1 << 5;
     /** Extra margin (blocks) the GPU test adds around the full 16^3 section box; CPU region tests use the same. */
     static final float CULL_MARGIN = 0.5f;
 
@@ -96,6 +101,10 @@ final class ShadowPass {
     private long statCacheHits, statBuilds;
 
     private boolean deleted;
+
+    /** Profiler-only GPU section counters; null unless -Dnvidium.profile (or after a failure). */
+    private ProfileCounters profileCounters;
+    private boolean profileCountersFailed;
 
     ShadowPass(int sceneSize, int maxRegions) {
         this.sceneSize = sceneSize;
@@ -315,6 +324,16 @@ final class ShadowPass {
             return 0;
         }
 
+        //Profiler-only: point scene offset 184 at this frame's counter slot and set cull flag bit5
+        long statisticsPtr = refs.statistics();
+        if (NvProfiler.ENABLED) {
+            long slot = profileSlot();
+            if (slot != 0) {
+                statisticsPtr = slot;
+                flags |= FLAG_PROFILE_COUNTERS;
+            }
+        }
+
         //Scene data, byte-identical layout to RenderPipeline.renderFrame / occlusion/scene.glsl SceneData
         {
             Vector3f delta = new Vector3f((float) (px-(chunkPos.x<<4)), (float) (py-(chunkPos.y<<4)), (float) (pz-(chunkPos.z<<4)));
@@ -349,7 +368,7 @@ final class ShadowPass {
             addr += 8;
             MemoryUtil.memPutLong(addr, refs.terrainData());
             addr += 8;
-            MemoryUtil.memPutLong(addr, refs.statistics());
+            MemoryUtil.memPutLong(addr, statisticsPtr);//184 (shadow mode: only the profiler counters use it)
             addr += 8;
             MemoryUtil.memPutFloat(addr, RenderSystem.getShaderFogStart());
             addr += 4;
@@ -425,6 +444,125 @@ final class ShadowPass {
         MemoryUtil.memPutFloat(cb + 28, capBlocks);
     }
 
+    // ---- profiler-only shadow section counters ----
+
+    private long profileSlot() {
+        if (this.profileCountersFailed) return 0;
+        try {
+            if (this.profileCounters == null) {
+                this.profileCounters = new ProfileCounters();
+            }
+            return this.profileCounters.acquire();
+        } catch (RuntimeException | LinkageError e) {
+            this.profileCountersFailed = true;
+            me.cortex.nvidium.renderers.IrisGlState.warnOnce("shadowProfileCounters",
+                    "LeatherJacket profiler: shadow section counters disabled: " + e);
+            if (this.profileCounters != null) {
+                try { this.profileCounters.delete(); } catch (Throwable ignored) {}
+                this.profileCounters = null;
+            }
+            return 0;
+        }
+    }
+
+    /** Profiler only: call after the opaque shadow draw of a frame (fences the slot armed by prepare). Never throws. */
+    void afterOpaqueShadowDraw() {
+        if (this.profileCounters == null || this.profileCountersFailed) return;
+        try {
+            this.profileCounters.fenceArmed();
+        } catch (RuntimeException | LinkageError e) {
+            this.profileCountersFailed = true;
+            me.cortex.nvidium.renderers.IrisGlState.warnOnce("shadowProfileCounters",
+                    "LeatherJacket profiler: shadow section counters disabled: " + e);
+        }
+    }
+
+    /**
+     * Ring of 8 u32 {drawn, culled} slots in a persistent, coherent, mapped buffer. A slot is reused only after the
+     * fence placed behind the draw that filled it has signalled (polled with timeout 0, never blocks); its value is then
+     * reported to NvProfiler and the slot is cleared. If the oldest slot is not ready this frame is simply not counted.
+     */
+    private static final class ProfileCounters {
+        private static final int SLOTS = 8;
+        private static final int SLOT_BYTES = 16;
+        private final int buffer;
+        private final long mapped;
+        private final long gpuAddress;
+        private final long[] fences = new long[SLOTS];
+        private int next;
+        private int armed = -1;
+
+        ProfileCounters() {
+            int flags = org.lwjgl.opengl.GL30C.GL_MAP_READ_BIT | org.lwjgl.opengl.GL30C.GL_MAP_WRITE_BIT
+                    | org.lwjgl.opengl.GL44C.GL_MAP_PERSISTENT_BIT | org.lwjgl.opengl.GL44C.GL_MAP_COHERENT_BIT;
+            this.buffer = glCreateBuffers();
+            glNamedBufferStorage(this.buffer, (long) SLOTS * SLOT_BYTES, flags);
+            this.mapped = nglMapNamedBufferRange(this.buffer, 0, (long) SLOTS * SLOT_BYTES, flags);
+            if (this.mapped == 0) {
+                glDeleteBuffers(this.buffer);
+                throw new IllegalStateException("could not map the shadow profile counter buffer");
+            }
+            MemoryUtil.memSet(this.mapped, 0, (long) SLOTS * SLOT_BYTES);
+            long[] holder = new long[1];
+            glGetNamedBufferParameterui64vNV(this.buffer, GL_BUFFER_GPU_ADDRESS_NV, holder);
+            glMakeNamedBufferResidentNV(this.buffer, org.lwjgl.opengl.GL15C.GL_READ_WRITE);
+            if (holder[0] == 0) {
+                throw new IllegalStateException("no GPU address for the shadow profile counter buffer");
+            }
+            this.gpuAddress = holder[0];
+        }
+
+        /** Slot GPU address for the frame being built, or 0 when no slot is free (not counted this frame). */
+        long acquire() {
+            if (this.armed >= 0 && this.fences[this.armed] == 0) {
+                //prepare built twice without a draw in between (e.g. nothing drawn): reuse the same slot
+                MemoryUtil.memSet(this.mapped + (long) this.armed * SLOT_BYTES, 0, SLOT_BYTES);
+                return this.gpuAddress + (long) this.armed * SLOT_BYTES;
+            }
+            int slot = this.next;
+            long fence = this.fences[slot];
+            if (fence != 0) {
+                int r = org.lwjgl.opengl.GL32C.glClientWaitSync(fence, 0, 0);
+                if (r != org.lwjgl.opengl.GL32C.GL_ALREADY_SIGNALED && r != org.lwjgl.opengl.GL32C.GL_CONDITION_SATISFIED) {
+                    if (r == org.lwjgl.opengl.GL32C.GL_WAIT_FAILED) {
+                        throw new IllegalStateException("glClientWaitSync failed");
+                    }
+                    this.armed = -1;
+                    return 0;
+                }
+                org.lwjgl.opengl.GL32C.glDeleteSync(fence);
+                this.fences[slot] = 0;
+                long a = this.mapped + (long) slot * SLOT_BYTES;
+                NvProfiler.setShadowSectionCounts(Integer.toUnsignedLong(MemoryUtil.memGetInt(a)),
+                        Integer.toUnsignedLong(MemoryUtil.memGetInt(a + 4)));
+            }
+            MemoryUtil.memSet(this.mapped + (long) slot * SLOT_BYTES, 0, SLOT_BYTES);
+            this.next = (slot + 1) % SLOTS;
+            this.armed = slot;
+            return this.gpuAddress + (long) slot * SLOT_BYTES;
+        }
+
+        void fenceArmed() {
+            if (this.armed < 0 || this.fences[this.armed] != 0) return;
+            //shader atomics -> client-mapped (coherent) memory: barrier before the fence makes them visible to the CPU
+            glMemoryBarrier(org.lwjgl.opengl.GL44C.GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+            this.fences[this.armed] = org.lwjgl.opengl.GL32C.glFenceSync(org.lwjgl.opengl.GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            this.armed = -1;
+        }
+
+        void delete() {
+            for (int i = 0; i < SLOTS; i++) {
+                if (this.fences[i] != 0) {
+                    org.lwjgl.opengl.GL32C.glDeleteSync(this.fences[i]);
+                    this.fences[i] = 0;
+                }
+            }
+            glMakeNamedBufferNonResidentNV(this.buffer);
+            glUnmapNamedBuffer(this.buffer);
+            glDeleteBuffers(this.buffer);
+        }
+    }
+
     /** F3 lines (integrator: call from RenderPipeline.addDebugInfo when Iris mode is active). */
     void addDebugInfo(List<String> info) {
         info.add("LJ shadow cull: " + IrisShadowCullData.kindName(this.statKind)
@@ -445,6 +583,10 @@ final class ShadowPass {
         glMakeNamedBufferNonResidentNV(this.commandBuffer);
         glDeleteBuffers(this.sceneBuffer);
         glDeleteBuffers(this.commandBuffer);
+        if (this.profileCounters != null) {
+            try { this.profileCounters.delete(); } catch (Throwable ignored) {}
+            this.profileCounters = null;
+        }
         MemoryUtil.nmemFree(this.sceneScratch);
         MemoryUtil.nmemFree(this.commandScratch);
     }

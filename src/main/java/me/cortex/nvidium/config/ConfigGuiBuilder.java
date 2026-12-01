@@ -183,17 +183,14 @@ public class ConfigGuiBuilder {
                 .build();
     }
 
-    /** Shaderpack (Iris mode) performance options. All read live by the renderer, except iris_split_solid which
-     *  rebuilds the Iris terrain programs on apply (MixinSodiumOptionsGUI -> NvidiumWorldRenderer.reloadShaders). */
+    /** Shaderpack (Iris mode) performance options. All read live by the renderer (iris_split_solid is latched per
+     *  pass and builds its partner program lazily on first use, so it needs no program rebuild either). */
     private static ImmutableList<OptionGroup> buildShaderPerfGroups() {
-        OptionFlag shaderReload = NvidiumOptionFlags.REQUIRES_SHADER_RELOAD;
-        OptionFlag[] splitFlags = shaderReload != null ? new OptionFlag[]{shaderReload} : new OptionFlag[0];
-
         OptionGroup safe = OptionGroup.createBuilder()
                 .add(tick("shadow_section_cull", OptionImpact.MEDIUM, true,
                         (o, v) -> o.shadow_section_cull = v, o -> o.shadow_section_cull))
                 .add(tick("iris_split_solid", OptionImpact.MEDIUM, true,
-                        (o, v) -> o.iris_split_solid = v, o -> o.iris_split_solid, splitFlags))
+                        (o, v) -> o.iris_split_solid = v, o -> o.iris_split_solid))
                 .add(tick("debug_gl_errors", OptionImpact.LOW, true,
                         (o, v) -> o.debug_gl_errors = v, o -> o.debug_gl_errors))
                 .build();

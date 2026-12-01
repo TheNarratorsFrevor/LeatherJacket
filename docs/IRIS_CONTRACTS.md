@@ -119,8 +119,11 @@ there and no Iris task/mesh shader reads offset 160 outside shadow mode.
 | 16 | `vec4 h1 = { vec3 lightDir (unit, world axes, FROM terrain TO light); float distanceCapBlocks (+inf = none) }` |
 | 32 | `vec4 planes[13]` — `(a,b,c,w)`, inside iff `a*x+b*y+c*z+w >= 0`, x/y/z relative to the renderLayer camera |
 
-Flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (wave 2 consumer; set from config already),
-bit3 distance cap, bit4 shadow occlusion results valid (wave 2, never set yet). The shader treats `boxHalf`/cap ≥ 1e30 as "none".
+Flags: bit0 Iris frustum cull, bit1 XY clip, bit2 light-face cull (consumer: `nvd_shadowLightFaceDropMask`, opaque
+shadow task only), bit3 distance cap, bit4 shadow occlusion results valid (wave 2, never set yet), bit5 profiler section
+counters (extension, only with `-Dnvidium.profile`: the SHADOW scene's offset 184 (`statistics_buffer`) then points at a
+u32 `{drawn, culled}` slot owned by `ShadowPass.ProfileCounters`; no shadow-mode task path uses offset 184 otherwise).
+The shader treats `boxHalf`/cap ≥ 1e30 as "none".
 
 ### Iris frustum dispatch (`IrisShadowCullData`, name-based reflection, MethodHandles resolved once, warn-once)
 | Iris frustum class (exact class) | GPU test | Source |
@@ -144,7 +147,7 @@ fallback Iris's `shadowLightVectorFromOrigin` (= `CelestialUniforms.getShadowLig
 | `shadow_section_cull` | true | bit0 (per-section Iris frustum cull). Off = v0.2.5 region-only culling. Pack-invisible (Iris parity). |
 | `shadow_clip_xy` / `shadow_clip_slack` | false / 1.10 | bit1: cull sections/regions whose box is outside the undistorted shadow ortho square ×slack in light-space **X/Y only, never Z**. Slack is clamped to [1, 16]. **May clip distant shadows** with radial distortion (casters outside the square whose receivers map inside along the diagonals) and **breaks cascaded/tiled shadow maps**. |
 | `shadow_distance_cap` | 0 | chunks; bit3: camera-centred cube of ±cap×16 blocks (all 3 axes). Pack-visible (shadows end at the cap). |
-| `shadow_light_face_cull` | false | sets bit2 only (consumer is wave 2, `task.glsl`). |
+| `shadow_light_face_cull` | false | opt-in, visible: the opaque shadow task drops the axis facings (Sodium order +X,+Y,+Z,-X,-Y,-Z) whose normal points at the light (`dot(n, lightDir) > 1e-3`); the unassigned facing is always kept; translucent shadow is untouched. Changes acne / peter-panning / leaks (Iris disables back-face culling in shadow). |
 
 ### Frame cache (§3.2)
 The translucent shadow call reuses the command list/scene/cull block built by the opaque call: `prepare` skips the region
@@ -187,3 +190,12 @@ matrices/fog; `IrisTerrainRasterizer.raster()` then draws SOLID (filter solid) f
 switching with `IrisTerrainProgram.activateFrom` (Iris restore + setupState equivalent). Afterwards the cutout program is
 bound with its own state again, so callers (RenderPipeline, the shadow pass) are unchanged. `rasterShadow(program, n, addr)`
 is the same as `raster(program, MODE_SHADOW, n, addr)`. Status string: `IrisTerrainPrograms.currentSplitStatus()`.
+
+## Integrated shadow task path (perf integration)
+Shadow mode in `terrain/iris/task.glsl` runs, per section: hidden or empty (opaque total 0) → exit before any cull
+work; split-class "none" for this draw → exit (unless the profiler counter needs the cull result); runtime cull
+(`nvd_sectionOutsideClip`) → profiler count (unfiltered or solid draw only, so each section counts once) → exit if
+culled; then all faces in one bin (no split, no light-face cull: the original path) or up to 7 per-facing bins
+(`nvd_populateTasksFiltered(..., cull = false, dropMask)`). Offline: verify2/INT/sim/sim2.py (160k cases: solid ∪ cutout
+= unfiltered, no overlap, dropMask = exactly the dropped facings, counter = exactly once per live section).
+

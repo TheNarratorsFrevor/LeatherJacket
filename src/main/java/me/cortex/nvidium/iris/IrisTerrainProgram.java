@@ -290,6 +290,11 @@ public class IrisTerrainProgram {
         return splitThisPass && !deleted ? splitSolid : null;
     }
 
+    /** True while a split partner is attached (false after disableSplit or when none was built). */
+    boolean hasSplitSolid() {
+        return splitSolid != null && !deleted;
+    }
+
     void setSplitSolid(IrisTerrainProgram solid) {
         this.splitSolid = solid;
         this.splitThisPass = false;

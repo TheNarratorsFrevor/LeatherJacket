@@ -8,7 +8,8 @@
 // Uniform: nvd_taskMode  bits 0-1 = mode:
 //                          0 = primary  (nvd_tscene.sectionVisibility bit0, per-face culling)
 //                          1 = temporal ((nvd_tscene.sectionVisibility & 3) == 1, per-face culling)
-//                          2 = shadow   (no visibility, skip hidden/empty, all 7 facings in one bin)
+//                          2 = shadow   (no visibility, skip hidden/empty, all 7 facings in one bin; the opt-in
+//                                        light-face cull, cull block flag bit2, drops light-facing axis facings)
 //                        bits 2-3 = quad filter (solid/cutout split, docs/IRIS_CONTRACTS.md "Solid/cutout split"):
 //                          0 = all opaque quads (the pre-split behaviour, code path unchanged)
 //                          1 = solid quads only (Sodium SOLID pass)  -> drawn with the Iris SOLID / SHADOW_SOLID program
@@ -159,7 +160,9 @@ void nvd_putFacing(inout uint idx, inout uint lastIndex, uint fr, uint count, ui
 }
 
 //Filtered variant of populateTasksCulled (cull = true) / populateTasksAllFaces (cull = false). At most 7 bins.
-void nvd_populateTasksFiltered(ivec3 relChunkPos, uvec4 ranges, uvec4 solid, uint qfilter, bool cull) {
+// dropMask (cull = false only): bit i set = skip axis facing i entirely (shadow light-face cull); 0 = keep all.
+// qfilter NVD_FILTER_ALL with solid = uvec4(0) emits whole facings.
+void nvd_populateTasksFiltered(ivec3 relChunkPos, uvec4 ranges, uvec4 solid, uint qfilter, bool cull, uint dropMask) {
     uint idx = 0;
     uint lastIndex = 0;
 
@@ -172,27 +175,34 @@ void nvd_populateTasksFiltered(ivec3 relChunkPos, uvec4 ranges, uvec4 solid, uin
     uint c;
 
     c = ranges.x&0xFFFF;
-    if (!cull || relChunkPos.x <= 0) nvd_putFacing(idx, lastIndex, fr, c, solid.x&0xFFFF, qfilter);
+    if (cull ? relChunkPos.x <= 0 : (dropMask & 1u) == 0u) nvd_putFacing(idx, lastIndex, fr, c, solid.x&0xFFFF, qfilter);
     fr += c;
     c = (ranges.x>>16)&0xFFFF;
-    if (!cull || relChunkPos.y <= 0) nvd_putFacing(idx, lastIndex, fr, c, (solid.x>>16)&0xFFFF, qfilter);
+    if (cull ? relChunkPos.y <= 0 : (dropMask & 2u) == 0u) nvd_putFacing(idx, lastIndex, fr, c, (solid.x>>16)&0xFFFF, qfilter);
     fr += c;
     c = ranges.y&0xFFFF;
-    if (!cull || relChunkPos.z <= 0) nvd_putFacing(idx, lastIndex, fr, c, solid.y&0xFFFF, qfilter);
+    if (cull ? relChunkPos.z <= 0 : (dropMask & 4u) == 0u) nvd_putFacing(idx, lastIndex, fr, c, solid.y&0xFFFF, qfilter);
     fr += c;
     c = (ranges.y>>16)&0xFFFF;
-    if (!cull || relChunkPos.x >= 0) nvd_putFacing(idx, lastIndex, fr, c, (solid.y>>16)&0xFFFF, qfilter);
+    if (cull ? relChunkPos.x >= 0 : (dropMask & 8u) == 0u) nvd_putFacing(idx, lastIndex, fr, c, (solid.y>>16)&0xFFFF, qfilter);
     fr += c;
     c = ranges.z&0xFFFF;
-    if (!cull || relChunkPos.y >= 0) nvd_putFacing(idx, lastIndex, fr, c, solid.z&0xFFFF, qfilter);
+    if (cull ? relChunkPos.y >= 0 : (dropMask & 16u) == 0u) nvd_putFacing(idx, lastIndex, fr, c, solid.z&0xFFFF, qfilter);
     fr += c;
     c = (ranges.z>>16)&0xFFFF;
-    if (!cull || relChunkPos.z >= 0) nvd_putFacing(idx, lastIndex, fr, c, (solid.z>>16)&0xFFFF, qfilter);
+    if (cull ? relChunkPos.z >= 0 : (dropMask & 32u) == 0u) nvd_putFacing(idx, lastIndex, fr, c, (solid.z>>16)&0xFFFF, qfilter);
     fr += c;
     c = ranges.w&0xFFFF;
     nvd_putFacing(idx, lastIndex, fr, c, solid.w&0xFFFF, qfilter);
 
     emitMeshlets(lastIndex);
+}
+
+uint nvd_opaqueTotal(uvec4 ranges) {
+    return (ranges.x&0xFFFF) + ((ranges.x>>16)&0xFFFF)
+         + (ranges.y&0xFFFF) + ((ranges.y>>16)&0xFFFF)
+         + (ranges.z&0xFFFF) + ((ranges.z>>16)&0xFFFF)
+         + (ranges.w&0xFFFF);
 }
 
 //Per-facing solid quad counts of a MIXED section from its split record, or uvec4(0) (= everything is cutout) if the
@@ -236,6 +246,47 @@ void main() {
     chunk.y >>= 32-9;
     chunk -= nvd_tscene.chunkPosition.xyz;
 
+    if (shadow) {
+        origin = vec3(chunk<<4);
+        baseOffset = uint(header.w);
+        //Hidden (NvidiumAPI.hideSection) or empty (no opaque quads): nothing to cull, count or draw
+        if (((header.y >> 17) & 1) != 0 || nvd_opaqueTotal(ranges) == 0u) {
+            quadCount = 0;
+            gl_TaskCountNV = 0;
+            return;
+        }
+        //Solid/cutout split: pure sections are drawn whole by one of the two draws (same rule as below)
+        uint shSplitClass = (uint(header.y) >> 26) & 3u;
+        bool shNone = reqFilter != NVD_FILTER_ALL
+                && (reqFilter == NVD_FILTER_SOLID ? (shSplitClass == 0u || shSplitClass == 2u) : shSplitClass == 1u);
+        //Profiler-only section counter (cull block flag bit5): counted once per section, by the unfiltered or solid draw
+        bool shCount = reqFilter != NVD_FILTER_CUTOUT && nvd_shadowProfileEnabled();
+        if (shNone && !shCount) {
+            quadCount = 0;
+            gl_TaskCountNV = 0;
+            return;
+        }
+        //Runtime shadow cull block (Iris frustum / distance cap / XY clip) or the legacy compile-time clip test
+        bool shCulled = nvd_sectionOutsideClip(header, chunk);
+        if (shCount) {
+            nvd_shadowProfileCount(shCulled);
+        }
+        if (shNone || shCulled) {
+            quadCount = 0;
+            gl_TaskCountNV = 0;
+            return;
+        }
+        uint shFilter = shSplitClass == 3u ? reqFilter : NVD_FILTER_ALL;
+        uint dropMask = nvd_shadowLightFaceDropMask();
+        if (shFilter == NVD_FILTER_ALL && dropMask == 0u) {
+            populateTasksAllFaces(ranges);
+        } else {
+            nvd_populateTasksFiltered(chunk, ranges, shFilter == NVD_FILTER_ALL ? uvec4(0) : nvd_loadSolidCounts(header, ranges),
+                                      shFilter, false, dropMask);
+        }
+        return;
+    }
+
     //Solid/cutout split: resolve the qfilter for this section's class. Pure sections need no record:
     // all-solid sections are drawn whole by the solid draw, legacy/all-cutout ones whole by the cutout draw.
     uint qfilter = reqFilter;
@@ -255,22 +306,6 @@ void main() {
     origin = vec3(chunk<<4);
     baseOffset = uint(header.w);
 
-    if (shadow) {
-        //Hidden (NvidiumAPI.hideSection) or culled by the optional clip test: emit nothing.
-        //Empty sections have all range counts at 0 and so emit no meshlets.
-        if (((header.y >> 17) & 1) != 0 || nvd_sectionOutsideClip(header, chunk)) {
-            quadCount = 0;
-            gl_TaskCountNV = 0;
-            return;
-        }
-        if (qfilter == NVD_FILTER_ALL) {
-            populateTasksAllFaces(ranges);
-        } else {
-            nvd_populateTasksFiltered(chunk, ranges, nvd_loadSolidCounts(header, ranges), qfilter, false);
-        }
-        return;
-    }
-
     #ifdef STATISTICS_SECTIONS
     //With the split, a section is counted by its first draw only (solid draw for classes 1/3, cutout draw otherwise)
     if ((nvd_taskMode & 3u) == 0u && (reqFilter != NVD_FILTER_CUTOUT || ((uint(header.y) >> 26) & 3u) == 2u || ((uint(header.y) >> 26) & 3u) == 0u)) {
@@ -281,7 +316,7 @@ void main() {
     if (qfilter == NVD_FILTER_ALL) {
         populateTasksCulled(chunk, ranges);
     } else {
-        nvd_populateTasksFiltered(chunk, ranges, nvd_loadSolidCounts(header, ranges), qfilter, true);
+        nvd_populateTasksFiltered(chunk, ranges, nvd_loadSolidCounts(header, ranges), qfilter, true, 0u);
     }
 
     #ifdef STATISTICS_QUADS

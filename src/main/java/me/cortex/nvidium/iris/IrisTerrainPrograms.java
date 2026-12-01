@@ -215,7 +215,15 @@ public class IrisTerrainPrograms {
 
     /** One-line split status for debug output (F3 / logs). */
     public String splitStatus() {
-        return "split gbuffer: " + solidStatus + ", shadow: " + shadowSolidStatus;
+        return "split gbuffer: " + liveStatus(solidStatus, opaque) + ", shadow: " + liveStatus(shadowSolidStatus, shadowOpaque);
+    }
+
+    //Build status, corrected for what is true right now: the config kill switch, or a runtime failure that dropped the split
+    private static String liveStatus(String built, IrisTerrainProgram cutout) {
+        if (!"on".equals(built)) return built;
+        if (cutout == null || !cutout.hasSplitSolid()) return "off (disabled after a runtime error, see log)";
+        if (Nvidium.config != null && !Nvidium.config.iris_split_solid) return "off (config)";
+        return built;
     }
 
     /** Split status of the currently cached programs, or null if none are built. Never throws. */
