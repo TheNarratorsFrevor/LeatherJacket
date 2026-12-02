@@ -367,8 +367,9 @@ public class IrisTerrainPrograms {
      * Voxelization guard (plan2 §1.3): null if nothing indicates that the pack's shadow pass writes anything besides the
      * shadow map, else a short human-readable reason. Fires on any of
      * <ul>
-     *   <li>Iris's own {@code ShadowRenderer.packHasVoxelization} (the pack has a shadow geometry shader, or (1.7.x) uses
-     *       images in the shadow pass), read by reflection, optional;</li>
+     *   <li>Iris's own {@code ShadowRenderer.packHasVoxelization} (the pack has a shadow geometry shader; Iris 1.7.6 also
+     *       has {@code setUsesImages}, but nothing calls it, so image use is only caught by the source scan below), read
+     *       by reflection, optional;</li>
      *   <li>{@code shadow.culling=reversed} in the pack's shaders.properties ({@code ShadowRenderer.packCullingState},
      *       reflection; at run time ShadowPass also treats the Iris reversed frustum class itself as voxelizing);</li>
      *   <li>an image store / image atomic / atomic counter / SSBO in the shadow vertex, geometry, cutout fragment or

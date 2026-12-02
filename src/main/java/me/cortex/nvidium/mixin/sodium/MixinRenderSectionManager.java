@@ -130,6 +130,14 @@ public class MixinRenderSectionManager implements INvidiumWorldRendererGetter {
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void init(ClientWorld world, int renderDistance, CommandList commandList, CallbackInfo ci) {
+        //A build failure still pending here was reported for the previous RSM (its builder threads are joined by
+        // Sodium's destroy() before this one is created, and this RSM's builders have no jobs yet). It must not be
+        // acted on by this RSM: e.g. late reports from a pack that was just blacklisted would otherwise disable LJ for
+        // the session, or blacklist the next healthy pack, the first time a later RSM with a renderer draws SOLID.
+        String staleFailure = SodiumResultCompatibility.takeBuildFailure();
+        if (staleFailure != null) {
+            Nvidium.LOGGER.debug("LeatherJacket: discarding a chunk build failure of the previous world renderer: " + staleFailure);
+        }
         if (this.nvidium$decided == null) {
             //The ChunkBuilder vertex-type hook did not apply (Sodium changed?): Sodium builds its own 20-byte format,
             // which LJ cannot render. Stay disabled; Sodium renders normally.

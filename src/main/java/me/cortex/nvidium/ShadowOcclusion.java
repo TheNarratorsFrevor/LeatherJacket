@@ -46,7 +46,9 @@ import static org.lwjgl.opengl.NVVertexBufferUnifiedMemory.glBufferAddressRangeN
  *       shadow frame AND passes this frame's shadow cull (Iris frustum / cap / XY clip, the exact test the pack draw
  *       uses), with an undistorted orthographic light matrix: the shadow MVP's x/y/w rows (the pack's undistorted
  *       shadow square) and a private z range covering every region in the command list. Occluder fragments outside
- *       the unsquashed Iris shadow depth range (near 0.05 / far 256 around the light camera) are discarded: an occluder
+ *       the unsquashed Iris shadow depth range (Iris 1.7.6: shadowNearPlane/shadowFarPlane, default -100.05 / 156
+ *       around the player-centred light camera, +-render distance * 16 when the pack sets -1; read from the real
+ *       projection, see below) are discarded: an occluder
  *       the pack's own map would clip must not hide what the map still holds (pack z squashing only widens it).</li>
  *   <li><b>Dilation:</b> the depth is max-filtered over 3x3 texels into a second depth target, so holes in the
  *       occluders that are only partly resolved (thin cave openings) stay open.</li>

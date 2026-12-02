@@ -349,6 +349,12 @@ void main() {
     // mc_midTexCoord: Iris 1.7 XHFP stores round(quad-average uv * 32768) as u16 (UNSIGNED_SHORT, not normalized), so
     // GL delivers the raw value; Iris's injected iris_MidTex multiplies by 1/32768. Rebuilt as the rounded average.
     ivec2 nvd_midTexRaw = (nvd_t0 + nvd_t1 + nvd_t2 + nvd_t3 + 2) >> 2;
+    // The 15 bit shrunk coordinate wraps when u == centroid == 0 (bias -1: round(0) - 1 = -1 -> raw 0x7FFF | sign):
+    // undoing the shrink then gives 32768 instead of 0. A raw 0xFFFF on all four corners is such a degenerate axis
+    // (Iris's voxelizeLightBlocks quads, uv = 0); Iris's midTex is 0 there. (u == 1.0 on all four corners would be the
+    // other reading of 0xFFFF, which no block quad produces.) The texcoord itself wraps the same way in Iris's shader.
+    nvd_midTexRaw = mix(nvd_midTexRaw, ivec2(0),
+                        equal(nvd_r0 & nvd_r1 & nvd_r2 & nvd_r3, uvec2(0xFFFFu)));
 
     // ---- this vertex
     nvd_in_pos = nvd_ps + nvd_sectionOrigin() + nvd_scene.nvd_subchunkOffset.xyz;
